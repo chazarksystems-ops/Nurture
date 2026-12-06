@@ -186,6 +186,32 @@ class Creature(private val context: Context) {
 
     // ---------------------------------------------------------------- care
 
+    /** The thing the user last took out and where it stood, so it can be put back. */
+    private var takenOut: Pair<FloorItem, Int>? = null
+
+    /**
+     * The user takes a thing out of the tank. Only the world changes: nothing is
+     * logged as learning, and whatever it learned about the thing stays learned.
+     */
+    fun takeOut(itemHash: String) = scope.launch {
+        val i = floor.indexOfFirst { it.hash == itemHash }
+        if (i < 0) return@launch
+        val item = floor.removeAt(i)
+        if (attending === item) attending = null
+        takenOut = item to i
+        saveFloor()
+        publish()
+    }
+
+    /** Puts back the thing last taken out, where it was. */
+    fun putBack() = scope.launch {
+        val (item, i) = takenOut ?: return@launch
+        takenOut = null
+        if (floor.none { it.hash == item.hash }) floor.add(i.coerceIn(0, floor.size), item)
+        saveFloor()
+        publish()
+    }
+
     /**
      * Drop a thing into the terrarium. To the creature it is a new opaque thing
      * with some opaque features: it cannot read the name or the properties.

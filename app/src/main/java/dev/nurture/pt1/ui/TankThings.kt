@@ -42,11 +42,11 @@ class TankThings(context: Context) {
         var rx = 0f
         var ry = 0f
         var cy = 0f
-        val color: Int = when (hue) {
-            0 -> Color.rgb(214, 84, 74); 1 -> Color.rgb(226, 146, 66); 2 -> Color.rgb(226, 204, 88)
-            3 -> Color.rgb(98, 178, 104); 4 -> Color.rgb(84, 136, 214); 5 -> Color.rgb(156, 104, 206)
-            else -> Color.rgb(150, 156, 150)
-        }
+        /** How far a finger has lifted it off the floor, in pixels. It sinks back when let go. */
+        var lift = 0f
+        /** A finger is carrying it. */
+        var held = false
+        val color: Int = colorOf(hue)
         val canRoll get() = shape == 0 || shape == -1
     }
 
@@ -60,9 +60,61 @@ class TankThings(context: Context) {
 
     val all: Collection<Thing> get() = things.values
 
-    /** Keep the set of things in step with the floor (at most 6, as the floor shows). */
+    fun find(hash: String): Thing? = things[hash]
+
+    /** A finger put it down somewhere new: where it rests is saved again. */
+    fun letGo(th: Thing) { th.held = false; th.vx = 0f; moved = true; savedAtMs = 0L }
+
+    companion object {
+        /** The room the tank has for things: more than this are not shown. */
+        const val ROOM = 6
+
+        fun colorOf(hue: Int): Int = when (hue) {
+            0 -> Color.rgb(214, 84, 74); 1 -> Color.rgb(226, 146, 66); 2 -> Color.rgb(226, 204, 88)
+            3 -> Color.rgb(98, 178, 104); 4 -> Color.rgb(84, 136, 214); 5 -> Color.rgb(156, 104, 206)
+            else -> Color.rgb(150, 156, 150)
+        }
+
+        /** Half width and half height of a thing of [shape] whose plain radius is [base]. */
+        fun halfSize(shape: Int, base: Float): Pair<Float, Float> = when (shape) {
+            2 -> base * 1.45f to base * 0.42f      // flat: a slab
+            1 -> base to base                      // spiky: a star
+            0 -> base to base                      // round: a ball
+            else -> base * 1.1f to base * 0.75f    // nothing set: a pebble
+        }
+
+        /** The outline of a thing into [path]. The maker's preview draws with this too, so it shows what will land. */
+        fun trace(path: Path, shape: Int, soft: Boolean, x: Float, cy: Float, rx: Float, ry: Float, t: Float) {
+            path.reset()
+            when (shape) {
+                1 -> {
+                    val n = 14
+                    for (i in 0..n) {
+                        val a = i * 2f * PI.toFloat() / n
+                        val rr = if (i % 2 == 0) 1f else 0.55f
+                        val px = x + cos(a) * rx * rr; val py = cy + sin(a) * ry * rr
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                }
+                2 -> path.addRoundRect(x - rx, cy - ry, x + rx, cy + ry, ry * 0.8f, ry * 0.8f, Path.Direction.CW)
+                else -> {
+                    val n = 32
+                    for (i in 0..n) {
+                        val a = i * 2f * PI.toFloat() / n
+                        val wave = if (soft) 1f + 0.06f * sin(a * 5f + t * 2f) else 1f
+                        val px = x + cos(a) * rx * wave; val py = cy + sin(a) * ry * wave
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                }
+            }
+        }
+    }
+
+    /** Keep the set of things in step with the floor (at most [ROOM], as the floor shows). */
     fun sync(floor: List<FloorItem>) {
-        val want = floor.take(6)
+        val want = floor.take(ROOM)
         val keep = want.map { it.hash }.toSet()
         things.keys.retainAll(keep)
         for (item in want) if (item.hash !in things) things[item.hash] = Thing(item).also {
@@ -81,13 +133,10 @@ class TankThings(context: Context) {
         for (t in things.values) {
             val k = when (t.size) { 0 -> Settings.TANK_THING_SMALL; 1 -> Settings.TANK_THING_BIG; else -> Settings.TANK_THING_PLAIN }
             val base = r * k
-            when (t.shape) {
-                2 -> { t.rx = base * 1.45f; t.ry = base * 0.42f }   // flat: a slab
-                1 -> { t.rx = base; t.ry = base }                   // spiky: a star
-                0 -> { t.rx = base; t.ry = base }                   // round: a ball
-                else -> { t.rx = base * 1.1f; t.ry = base * 0.75f } // nothing set: a pebble
-            }
-            t.cy = floorTop - t.ry
+            val (hx, hy) = halfSize(t.shape, base)
+            t.rx = hx; t.ry = hy
+            if (!t.held && t.lift > 0f) t.lift = max(0f, t.lift - (t.lift * 9f + 240f) * dt)   // it sinks back to the floor
+            t.cy = floorTop - t.ry - t.lift
             if (t.x.isNaN()) t.x = (0.12f + 0.76f * ((slot * 0.37f + 0.18f) % 1f)) * w
             else if (t.x <= 1f) t.x *= w     // a saved share of the width
             slot++
@@ -96,6 +145,7 @@ class TankThings(context: Context) {
         val tilt = if (abs(downX) < Settings.TANK_TILT_DEADZONE) 0f else downX - Settings.TANK_TILT_DEADZONE * Math.signum(downX)
         val g = Settings.TANK_ROLL * floorTop
         for (t in things.values) {
+            if (t.held) { t.vx = 0f; continue }
             when {
                 t.canRoll -> { t.vx += tilt * g * dt; t.vx *= max(0f, 1f - 0.7f * dt) }
                 t.shape == 2 -> { if (abs(tilt) > 0.25f) t.vx += tilt * g * 0.35f * dt; t.vx *= max(0f, 1f - 3f * dt) }
@@ -113,7 +163,7 @@ class TankThings(context: Context) {
         for (i in 1 until list.size) {
             val a = list[i - 1]; val b = list[i]
             val gap = (b.x - b.rx) - (a.x + a.rx)
-            if (gap < 0f) {
+            if (gap < 0f && a.lift < 1f && b.lift < 1f) {
                 a.x += gap / 2; b.x -= gap / 2
                 val v = (a.vx + b.vx) / 2; a.vx = v; b.vx = v
             }
@@ -160,30 +210,7 @@ class TankThings(context: Context) {
             edge.color = if (th.item.hash == lookingAt) Color.argb(200, 255, 255, 255) else scale(th.color, lit * 0.6f)
             c.save()
             c.rotate(((if (th.canRoll) th.angle else 0f) + wob + sway) * 180f / PI.toFloat(), th.x, th.cy + (if (th.canRoll) 0f else th.ry))
-            path.reset()
-            when (th.shape) {
-                1 -> {
-                    val n = 14
-                    for (i in 0..n) {
-                        val a = i * 2f * PI.toFloat() / n
-                        val rr = if (i % 2 == 0) 1f else 0.55f
-                        val x = th.x + cos(a) * th.rx * rr; val y = th.cy + sin(a) * th.ry * rr
-                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                    }
-                    path.close()
-                }
-                2 -> path.addRoundRect(th.x - th.rx, th.cy - th.ry, th.x + th.rx, th.cy + th.ry, th.ry * 0.8f, th.ry * 0.8f, Path.Direction.CW)
-                else -> {
-                    val n = 32
-                    for (i in 0..n) {
-                        val a = i * 2f * PI.toFloat() / n
-                        val soft = if (th.soft) 1f + 0.06f * sin(a * 5f + t * 2f) else 1f
-                        val x = th.x + cos(a) * th.rx * soft; val y = th.cy + sin(a) * th.ry * soft
-                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                    }
-                    path.close()
-                }
-            }
+            trace(path, th.shape, th.soft, th.x, th.cy, th.rx, th.ry, t)
             if (th.soft) paint.alpha = 215
             c.drawPath(path, paint)
             c.drawPath(path, edge)

@@ -10,6 +10,8 @@ object Settings {
     const val ZERO_REST_SECONDS = 8L
     /** A thing leaves the floor after it has been looked at this many times. */
     const val ZERO_ITEM_LOOKS = 40
+    /** How long "Undo" stays up after a thing is taken out of the tank. */
+    const val TAKE_OUT_UNDO_SECONDS = 6
     /** At most this many words of one Talk message reach it. */
     const val ZERO_WORDS_PER_TALK = 6
     /** A touch feels welcome when its wish for company is above this. */

@@ -58,6 +58,10 @@ class TerrariumView(context: Context) : View(context) {
     var onWhy: ((Bubble) -> Unit)? = null
     /** Tap a thing on the floor: the naming game. */
     var onItemTapped: ((FloorItem) -> Unit)? = null
+    /** Press and hold a thing: what to do with it. */
+    var onItemHeld: ((FloorItem) -> Unit)? = null
+    /** A thing was dragged up out of the water and let go. */
+    var onItemTakenOut: ((FloorItem) -> Unit)? = null
 
     /** The creature's body or tail brushed against a thing (at most every few seconds per thing). */
     var onBumped: ((FloorItem) -> Unit)? = null
@@ -79,6 +83,15 @@ class TerrariumView(context: Context) : View(context) {
     private val touching = HashSet<String>()
     private var lastDownX = 0f
     private var lastDownY = -1f
+    // A finger carrying a thing: along the floor to move it, up out of the water to take it out.
+    private var grabbed: TankThings.Thing? = null
+    private var carrying = false
+    private var grabX = 0f
+    private var grabY = 0f
+    private var floorTopPx = 0f
+    private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+    private val outPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f; pathEffect = android.graphics.DashPathEffect(floatArrayOf(18f, 14f), 0f) }
+    private val outText = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 36f; textAlign = Paint.Align.CENTER }
 
     private var state = UiState()
     private var drives = Drives()
@@ -158,7 +171,9 @@ class TerrariumView(context: Context) : View(context) {
 
         override fun onLongPress(e: MotionEvent) {
             val bubble = bubbleAt(e.x, e.y)
+            val item = floorRects.firstOrNull { it.first.contains(e.x, e.y) }?.second
             if (bubble != null) onPoke?.invoke(bubble)
+            else if (item != null) { grabbed = null; onItemHeld?.invoke(item) }
             else if (hypot(e.x - bodyX, e.y - bodyY) < bodyR * 1.4f) {
                 touchX = e.x; touchY = e.y; touchMs = SystemClock.uptimeMillis()
                 onHeld?.invoke()
@@ -215,8 +230,68 @@ class TerrariumView(context: Context) : View(context) {
 
     @Suppress("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (carry(event)) return true
         ink?.let { stir(it, event) }
         return gestures.onTouchEvent(event)
+    }
+
+    /** How high a carried thing must be let go to leave the tank. */
+    private fun outLine() = floorTopPx - height * 0.36f
+
+    /**
+     * A finger that goes down on a thing and moves picks it up. Let go low and it
+     * stays where it was put; let go above the line and it is taken out.
+     */
+    private fun carry(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                carrying = false; grabX = e.x; grabY = e.y
+                grabbed = if (bubbleAt(e.x, e.y) != null) null
+                else floorRects.firstOrNull { it.first.contains(e.x, e.y) }?.let { things.find(it.second.hash) }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val th = grabbed ?: return false
+                if (!carrying && hypot(e.x - grabX, e.y - grabY) > slop) {
+                    carrying = true
+                    th.held = true
+                    // the tap and long-press watcher lets go of this touch
+                    val cancel = MotionEvent.obtain(e)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    gestures.onTouchEvent(cancel)
+                    cancel.recycle()
+                }
+                if (carrying) {
+                    th.x = e.x.coerceIn(th.rx, (width - th.rx).coerceAtLeast(th.rx))
+                    th.lift = (floorTopPx - th.ry - e.y).coerceAtLeast(0f)
+                    invalidate()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val th = grabbed
+                grabbed = null
+                if (carrying && th != null) {
+                    carrying = false
+                    things.letGo(th)
+                    if (e.actionMasked == MotionEvent.ACTION_UP && e.y < outLine()) onItemTakenOut?.invoke(th.item)
+                    invalidate()
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /** While a thing is carried: the line it must cross to leave the tank. */
+    private fun drawOutLine(c: Canvas, w: Float) {
+        val th = grabbed ?: return
+        if (!carrying) return
+        val y = outLine()
+        val over = th.cy < y
+        outPaint.color = if (over) Color.argb(230, 255, 180, 168) else Color.argb(120, 219, 231, 227)
+        outText.color = outPaint.color
+        c.drawLine(24f, y, w - 24f, y, outPaint)
+        c.drawText(if (over) "let go to take it out" else "lift above the line to take it out", w / 2f, y - 22f, outText)
     }
 
     /** A finger dragged through the water pushes it, and leaves a faint warm trace of its own. */
@@ -260,6 +335,7 @@ class TerrariumView(context: Context) : View(context) {
         val light = (0.45f + 0.55f * ambient) * (1f - 0.45f * dusk)
         val back = mix(Color.rgb(24, 32, 30), Color.rgb(12, 14, 26), dusk, light)
         val floorTop = h * 0.82f
+        floorTopPx = floorTop
         val r = minOf(w, h) * 0.15f
         val down = senses
         val downX = down?.downX ?: 0f
@@ -289,6 +365,7 @@ class TerrariumView(context: Context) : View(context) {
         if (!asleep) feelContacts(r, now)
         drawHeard(canvas, w, floorTop)
         drawBubbles(canvas, w)
+        drawOutLine(canvas, w)
 
         // About 30 frames a second awake, 8 asleep: easy on the battery.
         // One timer only: every extra redraw (a new state, a movement) used to start another
@@ -580,7 +657,8 @@ class TerrariumView(context: Context) : View(context) {
         // each thing stands in the water; its label lies on the floor below it
         for (th in things.all) {
             val item = th.item
-            val label = if (item.text.length > 12) item.text.take(11) + "…" else item.text
+            val name = item.text.substringBefore(" (")   // the name it was given; its properties are what is drawn
+            val label = if (name.length > 12) name.take(11) + "…" else name
             val width = smallText.measureText(label)
             smallText.color = if (item.hash == state.lookingAt) Color.WHITE else Color.rgb(200, 210, 200)
             val lx = (th.x - width / 2).coerceIn(8f, (w - width - 8f).coerceAtLeast(8f))

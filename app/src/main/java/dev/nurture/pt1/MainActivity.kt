@@ -2,26 +2,35 @@ package dev.nurture.pt1
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.widget.ArrayAdapter
+import android.view.View
+import android.view.Window
 import android.widget.FrameLayout
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
 import dev.nurture.pt1.body.Voice
 import dev.nurture.pt1.life.Creature
+import dev.nurture.pt1.life.FloorItem
 import dev.nurture.pt1.life.Things
+import dev.nurture.pt1.ui.Icon
+import dev.nurture.pt1.ui.TankThings
 import dev.nurture.pt1.ui.TerrariumView
+import dev.nurture.pt1.ui.ThingPreview
 import dev.nurture.pt1.ui.ink.InkInput
 import dev.nurture.pt1.ui.ink.InkView
 import kotlinx.coroutines.CoroutineScope
@@ -36,12 +45,14 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * The one screen: the terrarium, a status line, and the controls
- * (drop in, talk, tuck in) plus a door to the science kit.
- * In the terrarium: tap a line about what it did (or a word it said) to reward it, hold to discourage it, tap or hold the creature
- * to touch it, tap a thing on the floor to name it.
- * Tap the status line to mute or unmute its sounds.
- * With the ink body on, the creature's tail is smoke in a small fluid tank behind the
+ * The one screen: the tank, with what the creature is doing as small chips over the
+ * water and four picture buttons under it (Things, Talk, Tuck in, Kit).
+ * In the tank: tap a line about what it did (or a word it said) to reward it, hold to
+ * discourage it, tap or hold the creature to touch it. Tap a thing to say a word for it.
+ * Press and hold a thing to choose what to do with it, or carry it with a finger: along
+ * the floor to move it, up out of the water to take it out (with a moment to undo).
+ * Things makes a new thing: a sheet that shows what will land as it is chosen.
+ * With the ink body on, the creature is ink in a small fluid tank behind the
  * terrarium; drag a finger through the water to stir it. The Kit turns it off or changes its look.
  * Built in code, with no XML layouts, to keep the starter small.
  */
@@ -51,8 +62,14 @@ class MainActivity : Activity() {
     private lateinit var terrarium: TerrariumView
     private val inkInput = InkInput()
     private var inkView: InkView? = null
-    private lateinit var status: TextView
-    private lateinit var sleepButton: Button
+    private lateinit var mindChip: TextView
+    private lateinit var wordsChip: TextView
+    private lateinit var soundChip: TextView
+    private lateinit var hint: TextView
+    private lateinit var notice: LinearLayout
+    private lateinit var sleepIcon: ImageView
+    private lateinit var sleepLabel: TextView
+    private var noticeJob: Job? = null
     private var heatTest: Job? = null
     /** The trouble the user has already been asked about, so the same one is not asked twice. */
     private var askedAbout: String? = null
@@ -72,9 +89,9 @@ class MainActivity : Activity() {
             onWhy = { creature.why(it) }
             onBumped = { creature.bumped(it.hash) }
             senses = creature.senses
-            onItemTapped = { item ->
-                askText("Name it", "one word for \"${item.text.take(30)}\"") { creature.name(item.hash, it) }
-            }
+            onItemTapped = { item -> askWord(item) }
+            onItemHeld = { item -> showThingMenu(item) }
+            onItemTakenOut = { item -> takeOut(item) }
         }
         if (prefs.getBoolean("ink", Settings.INK_ON_BY_DEFAULT)) {
             inkInput.look = prefs.getInt("inkLook", 0)
@@ -88,37 +105,65 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val stage = FrameLayout(this).apply {
-            inkView?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
-            addView(terrarium, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        }
-        status = TextView(this).apply {
-            setTextColor(Color.rgb(170, 185, 175)); textSize = 12f; setPadding(24, 8, 24, 8)
-            setBackgroundColor(Color.rgb(20, 26, 24))
+        mindChip = chip()
+        wordsChip = chip()
+        soundChip = chip().apply {
             setOnClickListener {
                 voice.muted = !voice.muted
                 prefs.edit().putBoolean("sound", !voice.muted).apply()
                 showStatus()
             }
         }
-        sleepButton = button("Tuck in") {
-            if (creature.ui.value.asleep) creature.wake() else creature.tuckIn()
+        hint = TextView(this).apply {
+            setTextColor(DIM); textSize = 13f; setPadding(dp(6), dp(8), dp(6), 0)
         }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), 0)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(mindChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+                addView(wordsChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+                addView(soundChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            })
+            addView(hint)
+        }
+        // A line that comes up for a few seconds, with one thing to tap ("Undo").
+        notice = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(PANEL, dp(22).toFloat(), LINE)
+            setPadding(dp(18), dp(4), dp(8), dp(4))
+            elevation = dp(6).toFloat()
+            visibility = View.GONE
+        }
+        val stage = FrameLayout(this).apply {
+            inkView?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+            addView(terrarium, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+            addView(notice, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(16) })
+        }
+        sleepIcon = ImageView(this)
+        sleepLabel = TextView(this)
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.rgb(20, 26, 24))
-            addView(button("Drop in") { askThing() }, weight())
-            addView(button("Talk") { askText("Talk", "a word or two, while it looks at a thing") { creature.talk(it) } }, weight())
-            addView(sleepButton, weight())
-            addView(button("Kit") { showKit() }, weight())
+            setBackgroundColor(PANEL)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            addView(picture(Icon.Kind.THINGS, "Things") { makeThing() }, weight())
+            addView(picture(Icon.Kind.TALK, "Talk") { askText("Talk to it", "a word or two, while it looks at a thing") { creature.talk(it) } }, weight())
+            addView(picture(Icon.Kind.SLEEP, "Tuck in", sleepIcon, sleepLabel) {
+                if (creature.ui.value.asleep) creature.wake() else creature.tuckIn()
+            }, weight())
+            addView(picture(Icon.Kind.KIT, "Kit") { showKit() }, weight())
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(View(this@MainActivity).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
             addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             // Android 15+ draws edge to edge: keep the controls clear of the system bars.
-            setBackgroundColor(Color.rgb(20, 26, 24))
+            setBackgroundColor(PANEL)
             setOnApplyWindowInsetsListener { v, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
@@ -129,7 +174,8 @@ class MainActivity : Activity() {
         ui.launch {
             creature.ui.collect { s ->
                 terrarium.render(s, creature.drives)
-                sleepButton.text = if (s.asleep) "Wake" else "Tuck in"
+                sleepLabel.text = if (s.asleep) "Wake" else "Tuck in"
+                sleepIcon.setImageDrawable(Icon(if (s.asleep) Icon.Kind.WAKE else Icon.Kind.SLEEP, ACCENT))
                 showStatus()
                 s.trouble.let { if (it == null) askedAbout = null else if (it != askedAbout) { askedAbout = it; askAboutTrouble(it) } }
             }
@@ -150,9 +196,18 @@ class MainActivity : Activity() {
     private fun showStatus() {
         val s = creature.ui.value
         val m = creature.learner
-        status.text = if (s.trouble != null) "${s.mind} · tap Kit for details"
-        else if (s.mind == "bedtime") "bedtime: tap what it did to reward it, hold to discourage it, or let it pass"
-        else "${s.mind} · understands ${m.understands()} · says ${m.says()} · ${if (voice.muted) "muted" else "sound on"}"
+        mindChip.text = if (s.mind.startsWith("bedtime")) "bedtime" else s.mind
+        wordsChip.text = "knows ${m.understands()} · says ${m.says()}"
+        wordsChip.visibility = if (s.trouble != null) View.GONE else View.VISIBLE
+        soundChip.text = if (voice.muted) "sound off" else "sound on"
+        val line = when {
+            s.trouble != null -> "Something is wrong with its memory. Tap Kit for details."
+            s.mind == "bedtime" -> "Bedtime: tap what it did to reward it, hold to discourage it, or let it pass."
+            s.floor.isEmpty() && !s.asleep -> "The tank is empty. Tap Things to make something for it."
+            else -> null
+        }
+        hint.text = line ?: ""
+        hint.visibility = if (line == null) View.GONE else View.VISIBLE
     }
 
     /**
@@ -293,35 +348,220 @@ class MainActivity : Activity() {
 
     private fun weight() = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
 
-    /**
-     * Drop a thing in: a name for the person's own use, and the properties the
-     * creature will actually sense (as features it has no words for).
-     */
-    private fun askThing() {
-        fun spinner(none: String, options: List<String>) = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf(none) + options)
-        }
-        val name = EditText(this).apply { hint = "a name for you to tell it by (it cannot read it)" }
-        val hue = spinner("no colour", Things.HUES)
-        val size = spinner("any size", Things.SIZES)
-        val shape = spinner("no shape", Things.SHAPES)
-        val glows = CheckBox(this).apply { text = "glows" }
-        val soft = CheckBox(this).apply { text = "soft" }
-        val form = LinearLayout(this).apply {
+    private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun rounded(fill: Int, radius: Float, stroke: Int? = null) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = radius
+        if (stroke != null) setStroke(dp(1), stroke)
+    }
+
+    private fun pressable(shape: GradientDrawable) = RippleDrawable(ColorStateList.valueOf(Color.argb(60, 255, 255, 255)), shape, shape)
+
+    /** A small label over the water. */
+    private fun chip() = TextView(this).apply {
+        setTextColor(TEXT); textSize = 13f
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        background = rounded(Color.argb(205, 24, 33, 30), dp(16).toFloat(), LINE)
+    }
+
+    /** One of the main buttons: a picture with a word under it. */
+    private fun picture(kind: Icon.Kind, label: String, image: ImageView = ImageView(this), text: TextView = TextView(this), onClick: () -> Unit) =
+        LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 16, 40, 0)
-            listOf(name, hue, size, shape, glows, soft).forEach { addView(it) }
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(8), 0, dp(6))
+            background = pressable(rounded(PANEL, dp(14).toFloat()))
+            image.setImageDrawable(Icon(kind, ACCENT))
+            addView(image, LinearLayout.LayoutParams(dp(30), dp(30)))
+            text.text = label; text.setTextColor(TEXT); text.textSize = 12f; text.gravity = Gravity.CENTER
+            addView(text, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(3) })
+            contentDescription = label
+            setOnClickListener { onClick() }
         }
-        AlertDialog.Builder(this)
-            .setTitle("Drop a thing in")
-            .setView(form)
-            .setPositiveButton("OK") { _, _ ->
-                val props = Things.props(hue.selectedItemPosition - 1, size.selectedItemPosition - 1, shape.selectedItemPosition - 1, glows.isChecked, soft.isChecked)
-                val text = name.text.toString().trim().ifEmpty { "thing" }
-                creature.feed(text, props)
+
+    /** A panel that comes up from the bottom of the screen. */
+    private fun sheet(build: LinearLayout.(Dialog) -> Unit): Dialog {
+        val d = Dialog(this)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val r = dp(22).toFloat()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(22))
+            background = GradientDrawable().apply {
+                setColor(PANEL); setStroke(dp(1), LINE)
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
+        box.build(d)
+        d.setContentView(ScrollView(this).apply { addView(box) })
+        d.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(MATCH_PARENT, WRAP_CONTENT)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        d.show()
+        d.window?.setLayout(MATCH_PARENT, WRAP_CONTENT)
+        return d
+    }
+
+    private fun sheetTitle(text: String) = TextView(this).apply {
+        this.text = text; setTextColor(TEXT); textSize = 19f; setPadding(0, 0, 0, dp(4))
+    }
+
+    private fun small(text: String) = TextView(this).apply {
+        this.text = text; setTextColor(DIM); textSize = 13f; setPadding(0, dp(14), 0, dp(6))
+    }
+
+    /** A wide button in a sheet. */
+    private fun action(label: String, fill: Int, ink: Int, onClick: () -> Unit) = TextView(this).apply {
+        text = label; setTextColor(ink); textSize = 16f; gravity = Gravity.CENTER
+        background = pressable(rounded(fill, dp(14).toFloat()))
+        minHeight = dp(50)
+        setOnClickListener { onClick() }
+    }
+
+    /** A row of choices where exactly one is picked. */
+    private fun choices(labels: List<String>, picked: Int, onPick: (Int) -> Unit): LinearLayout {
+        val views = ArrayList<TextView>()
+        fun show(sel: Int) = views.forEachIndexed { i, v ->
+            v.background = if (i == sel) rounded(Color.rgb(34, 56, 51), dp(12).toFloat(), ACCENT) else rounded(Color.rgb(20, 28, 25), dp(12).toFloat(), LINE)
+            v.setTextColor(if (i == sel) ACCENT else TEXT)
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            labels.forEachIndexed { i, label ->
+                val v = TextView(this@MainActivity).apply {
+                    text = label; textSize = 15f; gravity = Gravity.CENTER
+                    setOnClickListener { show(i); onPick(i) }
+                }
+                views += v
+                addView(v, LinearLayout.LayoutParams(0, dp(44), 1f).apply { if (i < labels.size - 1) marginEnd = dp(8) })
+            }
+            show(picked)
+        }
+    }
+
+    /** Shows a line over the tank for a few seconds, with one thing to tap. */
+    private fun showNotice(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        noticeJob?.cancel()
+        notice.removeAllViews()
+        notice.addView(TextView(this).apply {
+            this.text = text; setTextColor(TEXT); textSize = 14f; maxLines = 2
+            setPadding(0, dp(8), dp(10), dp(8))
+        })
+        if (actionLabel != null) notice.addView(TextView(this).apply {
+            this.text = actionLabel; setTextColor(ACCENT); textSize = 14f
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener { noticeJob?.cancel(); notice.visibility = View.GONE; onAction?.invoke() }
+        })
+        notice.visibility = View.VISIBLE
+        noticeJob = ui.launch { delay(Settings.TAKE_OUT_UNDO_SECONDS * 1000L); notice.visibility = View.GONE }
+    }
+
+    // ------------------------------------------------------------------ things
+
+    /** The name the user gave a thing, without the properties in brackets. */
+    private fun plainName(item: FloorItem) = item.text.substringBefore(" (").take(24)
+
+    private fun askWord(item: FloorItem) =
+        askText("Say a word for it", "one word for the ${plainName(item)}") { creature.name(item.hash, it) }
+
+    /** Out of the tank, with a few seconds to change one's mind. What it learned about the thing stays. */
+    private fun takeOut(item: FloorItem) {
+        creature.takeOut(item.hash)
+        showNotice("Took out the ${plainName(item)}", "Undo") { creature.putBack() }
+    }
+
+    /** Press and hold a thing: what can be done with it. */
+    private fun showThingMenu(item: FloorItem) {
+        sheet { d ->
+            addView(sheetTitle(plainName(item).replaceFirstChar { it.uppercase() }))
+            Things.describe(item.props).takeIf { it.isNotEmpty() }?.let {
+                addView(TextView(this@MainActivity).apply { text = it; setTextColor(DIM); textSize = 13f })
+            }
+            addView(action("Say a word for it", Color.rgb(34, 56, 51), ACCENT) { d.dismiss(); askWord(item) },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
+            addView(action("Take it out", Color.rgb(43, 27, 25), Color.rgb(255, 180, 168)) { d.dismiss(); takeOut(item) },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(small("You can also carry a thing with your finger: along the floor to move it, or up out of the water to take it out. It keeps what it learned about a thing that is taken out."))
+        }
+    }
+
+    /**
+     * Make a thing: what it looks like is shown as it is chosen, and every choice starts
+     * filled in, so what lands is never a surprise. The name is for the person; the
+     * creature senses only the properties (as features it has no words for).
+     */
+    private fun makeThing() {
+        if (creature.ui.value.floor.size >= TankThings.ROOM) {
+            showNotice("The tank is full. Press and hold a thing to take one out first.")
+            return
+        }
+        val nouns = listOf("ball", "star", "slab")
+        var shape = prefs.getInt("makeShape", 0).coerceIn(0, 2)
+        var hue = prefs.getInt("makeHue", 4).coerceIn(0, Things.HUES.size - 1)
+        var size = prefs.getInt("makeSize", 1).coerceIn(0, 1)
+        var glows = false
+        var soft = false
+        val preview = ThingPreview(this)
+        val name = EditText(this).apply {
+            setTextColor(TEXT); setHintTextColor(DIM); textSize = 15f; isSingleLine = true
+            background = rounded(Color.rgb(20, 28, 25), dp(12).toFloat(), LINE)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val what = TextView(this).apply { setTextColor(TEXT); textSize = 14f; gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) }
+        fun refresh() {
+            preview.shape = shape; preview.hue = hue; preview.size = size; preview.glows = glows; preview.soft = soft
+            preview.invalidate()
+            val words = listOfNotNull(Things.SIZES[size], if (soft) "soft" else null, if (glows) "glowing" else null, Things.HUES[hue], nouns[shape])
+            what.text = "A " + words.joinToString(" ")
+            name.hint = "Name it for yourself (optional): ${nouns[shape]}"
+        }
+        sheet { d ->
+            addView(sheetTitle("Make a thing"))
+            addView(preview, LinearLayout.LayoutParams(MATCH_PARENT, dp(150)).apply { topMargin = dp(8) })
+            addView(what)
+            addView(small("Shape"))
+            addView(choices(listOf("Ball", "Spiky", "Flat"), shape) { shape = it; refresh() })
+            addView(small("Colour"))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                val dots = ArrayList<View>()
+                fun show() = dots.forEachIndexed { i, v ->
+                    v.background = GradientDrawable().apply {
+                        setShape(GradientDrawable.OVAL); setColor(TankThings.colorOf(i))
+                        setStroke(dp(3), if (i == hue) Color.WHITE else Color.TRANSPARENT)
+                    }
+                }
+                Things.HUES.forEachIndexed { i, word ->
+                    val v = View(this@MainActivity).apply {
+                        contentDescription = word
+                        setOnClickListener { hue = i; show(); refresh() }
+                    }
+                    dots += v
+                    addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+                    addView(v, LinearLayout.LayoutParams(dp(40), dp(40)))
+                }
+                addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+                show()
+            })
+            addView(small("Size"))
+            addView(choices(listOf("Small", "Big"), size) { size = it; refresh() })
+            addView(small("Extras"))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(choices(listOf("No glow", "Glows"), 0) { glows = it == 1; refresh() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+                addView(choices(listOf("Hard", "Soft"), 0) { soft = it == 1; refresh() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+            addView(name, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
+            addView(action("Drop it in", ACCENT, Color.rgb(12, 30, 26)) {
+                prefs.edit().putInt("makeShape", shape).putInt("makeHue", hue).putInt("makeSize", size).apply()
+                creature.feed(name.text.toString().trim().ifEmpty { nouns[shape] }, Things.props(hue, size, shape, glows, soft))
+                d.dismiss()
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+        }
+        refresh()
     }
 
     private fun askText(title: String, hint: String, onOk: (String) -> Unit) {
@@ -332,5 +572,13 @@ class MainActivity : Activity() {
             .setPositiveButton("OK") { _, _ -> input.text.toString().trim().takeIf { it.isNotEmpty() }?.let(onOk) }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private companion object {
+        val PANEL = Color.rgb(24, 33, 30)
+        val LINE = Color.rgb(44, 58, 53)
+        val TEXT = Color.rgb(219, 231, 227)
+        val DIM = Color.rgb(143, 163, 156)
+        val ACCENT = Color.rgb(159, 224, 212)
     }
 }

@@ -19,6 +19,14 @@ existing events (attend, feel, sense) and the event log, as everything else does
   a slow column.
 - Where each thing rests is kept between visits (shared preferences "tank").
 
+## Making, moving and taking out things
+
+The Things button opens a sheet that shows the thing as it is chosen: shape, colour and size start filled in (the last ones used), with glow and soft as extras and an optional name for the person. Nothing is left "not set", so what lands is what was shown.
+
+A thing can be carried with a finger: along the floor to put it somewhere else, or up above the dashed line to take it out. Press and hold a thing for the same choices as buttons ("Say a word for it", "Take it out"). After a take out, "Undo" stays up for a few seconds (`Settings.TAKE_OUT_UNDO_SECONDS`) and puts it back where it stood.
+
+Taking a thing out changes the world only (`Creature.takeOut`, the floor list). No learner event is written: the creature keeps whatever it learned about the thing and its features. The tank holds `TankThings.ROOM` things; when it is full the Things button says so.
+
 ## Contact
 
 When the creature's head or tail comes against a thing, the thing shivers and
