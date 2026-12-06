@@ -16,6 +16,8 @@ object Settings {
     const val ZERO_TOUCH_WELCOME_ABOVE = 30.0
     /** Below this response strength it is bored of a repeated touch or shake (the fifth identical one in a row). */
     const val ZERO_BORED_BELOW = 0.25
+    /** A like or a fear this strong shows in its body when it looks at the thing. */
+    const val ZERO_FEELING_SHOWS = 0.3
     // The learning rates and thresholds themselves live in the :zero module (Params).
 
     // --- A creature, not a chatbot (the LLM arm on main; mostly unused on this branch) ---

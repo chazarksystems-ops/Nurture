@@ -2,6 +2,8 @@ package dev.nurture.zero
 
 import dev.nurture.zero.pilot.Agency
 import dev.nurture.zero.pilot.Grounding
+import dev.nurture.zero.pilot.Taste
+import dev.nurture.zero.pilot.runTaste
 import dev.nurture.zero.pilot.runAgency
 import dev.nurture.zero.pilot.runGrounding
 import java.io.File
@@ -42,6 +44,8 @@ class ZeroTest {
         a.marker(true, a.utter("o1", rng, 403_000).forms, 404_000)
         a.night(500_000)
         a.act("play", "interact:o1", 1000, 600_000)
+        a.drop("o3", 600_100, listOf("hue:2", "soft:1")); a.feel("o3", 1000, "touch", 600_200)
+        a.marker(false, listOf("kiv"), 600_300, about = "o1")
         a.close()
         val b = Learner.open(f)
         assertEquals(a.digest(), b.digest())
@@ -110,6 +114,52 @@ class ZeroTest {
         assertEquals(1, l.mind.says)
         assertEquals("kiv", l.mind.nameFor("o1"))
         assertTrue(List(20) { l.utter("o1", Rng(it.toLong()), 2000L + it) }.any { it.isWord && it.forms == listOf("kiv") })
+    }
+
+    @Test fun anUnderstoodWordCanBeLostAgain() {
+        val l = Learner.open(null)
+        repeat(5) { l.hear(listOf("kiv"), listOf("o1", "o2"), "o1", "talk", 10L + it) }
+        l.night(1000)
+        assertEquals(1, l.mind.says)
+        // Now the word keeps turning up with something else: the old meaning does not survive.
+        val lost = (0 until 3).flatMap { l.hear(listOf("kiv"), listOf("o1", "o2"), "o2", "talk", 2000L + it).lost }
+        assertEquals(listOf("kiv"), lost)
+        assertEquals(0, l.mind.understands); assertEquals(0, l.mind.says)
+        assertNull(l.mind.nameFor("o1"))
+        assertEquals(1, l.mind.words.getValue("kiv").lost)
+    }
+
+    @Test fun pokingASaidWordIsACorrection() {
+        val l = Learner.open(null)
+        repeat(5) { l.hear(listOf("kiv"), listOf("o1"), "o1", "talk", 10L + it) }
+        l.night(1000)
+        l.marker(true, listOf("kiv"), 2000, about = "o1")
+        assertEquals(1, l.mind.says)
+        l.marker(false, listOf("kiv"), 2001, about = "o1")
+        l.marker(false, listOf("kiv"), 2002, about = "o1")
+        assertEquals(0, l.mind.says)
+    }
+
+    @Test fun randomLabelsLeaveAlmostNothingUnderstood() {
+        val falsely = List(300) { runGrounding(Grounding.SHUFFLED, 7000L + it).understood }.average()
+        assertTrue(falsely < 0.05, "falsely understood per agent: $falsely")
+    }
+
+    @Test fun feelingsCarryOverToThingsThatShareAFeature() {
+        val l = Learner.open(null)
+        l.drop("a", 1, listOf("hue:1", "shape:0")); l.drop("b", 2, listOf("hue:1", "shape:1")); l.drop("c", 3, listOf("hue:2", "shape:0"))
+        repeat(10) { l.feel("a", 1000, "touch", 10L + it); l.feel("b", 1000, "touch", 30L + it); l.feel("c", -1000, "shake", 50L + it) }
+        l.drop("new1", 100, listOf("hue:1", "shape:2")); l.drop("new2", 101, listOf("hue:2", "shape:2")); l.drop("new3", 102, listOf("hue:0", "shape:2"))
+        assertTrue(l.liking("new1") > 0.2); assertTrue(l.liking("new2") < -0.2)
+        assertEquals(0.0, l.liking("new3"), 1e-9)
+        assertTrue(l.liking("a") > 0.8)
+    }
+
+    @Test fun likesAndFearsBeatChanceAndControlsDoNot() {
+        val seeds = List(200) { 9000L + it }
+        fun score(c: Taste) = seeds.map { runTaste(c, it) }.average()
+        assertTrue(score(Taste.PAIRED) > 0.9)
+        for (c in listOf(Taste.SHUFFLED, Taste.FROZEN, Taste.LESIONED)) assertEquals(0.5, score(c), 0.05, c.name)
     }
 
     @Test fun ambiguousNamingNeedsMoreThanOneScene() {

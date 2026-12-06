@@ -12,12 +12,16 @@ This branch installs as a separate app, **Nurture zero**
 
 | You do | It learns | You see |
 |---|---|---|
-| Drop a thing in | Nothing yet. The thing reaches it as an opaque id; it cannot read it | It looks at new things first and loses interest as they become familiar |
+| Drop a thing in, with a colour, size, shape, glow or softness | Nothing yet. The thing reaches it as an opaque id with opaque features; it cannot read the name | It looks at new things first and loses interest as they become familiar |
+| Pet it while it looks at a thing | It comes to like that thing, and new things that share its features | It wiggles when it looks at liked things and looks at them more |
+| Shake the phone while it looks at a thing | It comes to fear that thing, and new things that share its features | It flinches at feared things and looks at them less |
 | Tap a thing and give one word | The word binds to that thing. About five times and it understands the word | It perks up, then hops when the word clicks. Status line: "understands N" |
 | Talk while it is looking at a thing | The words bind to what it is looking at | Say a word it understands and it turns to that thing |
 | Talk while it is looking at nothing | The words spread thinly over everything on the floor, and sort themselves out across different scenes | Slower learning |
 | Tap or hold the creature | How each kind of touch usually feels | The same touch over and over fades until it yawns. Rest or the other touch brings it back |
 | Pat or poke a sound it made | Patted babble sounds come back more often, poked ones less | Its babble drifts toward what you pat |
+| Poke a word it said about a thing | A correction: the word pulls away from that thing | Poke it twice and it stops using the word for that thing |
+| Use a known word for something else | The old meaning is lost and has to be re-learned | "understands N" goes down; Kit shows "lost 1x" |
 | Tuck in for a full night | Understood words settle | Next morning it can say them when it looks at the thing. Status line: "says M" |
 
 Until its first night it only babbles (`ba`, `du`, `mi`...). **Kit** shows
@@ -33,7 +37,7 @@ the event log's state.
   checked each time the app starts. A log that fails the check is set aside
   and reported, never silently used or deleted.
 - **Mind** (`Mind.kt`): a few small tables (word to thing strengths, touch
-  profile, habituation, action values). It changes only by applying events, so
+  profile, habituation, action values, likes and fears per feature). It changes only by applying events, so
   replaying the log rebuilds exactly the same mind.
 - **Rules**: the delta rule `V <- V + 0.3 * (outcome - V)`, habituation
   (response x 0.7 per repeat, recovering 5% of the gap per minute), softmax
@@ -44,8 +48,10 @@ the event log's state.
 A literal blank slate is impossible, so the priors are written down (and
 recorded in the log's first event):
 
-- Things arrive already separated, as opaque ids. The same text dropped in
+- Things arrive already separated, as opaque ids. The same label dropped in
   twice is the same thing.
+- Things arrive with opaque feature keys (colour, size, shape, glow, soft).
+- A feeling it has while with a thing attaches to that thing's features.
 - Speech arrives already cut into word forms.
 - A fixed pool of twelve babble sounds.
 - The learning rules themselves and their rates.
@@ -64,7 +70,7 @@ Both were open questions. They are easy to change.
 
 ```
 cd zero
-../gradlew test     # 13 tests: log integrity, replay, learning rules, controls
+../gradlew test     # 18 tests: log integrity, replay, learning rules, controls
 ../gradlew pilot    # headless pilot, prints the receipt
 ```
 
@@ -74,8 +80,13 @@ See [pilot-receipt.md](pilot-receipt.md) for the first run.
 
 - The Android side of this branch has not been compiled or run on a phone.
   The `zero/` module is compiled and tested.
-- No forgetting, no word families, no demotion of a wrongly "understood" word.
-- Only two touch gestures. No tricks, no sound or rhythm, no item properties.
+- No forgetting with time and no word families. A word's history is never
+  aged out, so re-teaching a word a new meaning after long use is slow.
+- A thing's properties show only as words in its floor label. Nothing is drawn
+  in colour or shape yet.
+- No way yet to say "not that" when it turns to the wrong thing on hearing a
+  word. Correction works only on words it says.
+- Only two touch gestures. No tricks, no sound or rhythm.
 - The old transcript file still runs beside the new event log.
 - The LLM code is still in the tree, unused; the native build is switched off
   in `gradle.properties`.

@@ -9,13 +9,17 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import dev.nurture.pt1.body.Voice
 import dev.nurture.pt1.life.Creature
+import dev.nurture.pt1.life.Things
 import dev.nurture.pt1.ui.TerrariumView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,7 +80,7 @@ class MainActivity : Activity() {
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.rgb(20, 26, 24))
-            addView(button("Drop in") { askText("Drop a thing in", "anything: it cannot read it, it is just a new thing") { creature.feed(it) } }, weight())
+            addView(button("Drop in") { askThing() }, weight())
             addView(button("Talk") { askText("Talk", "a word or two, while it looks at a thing") { creature.talk(it) } }, weight())
             addView(sleepButton, weight())
             addView(button("Kit") { showKit() }, weight())
@@ -148,7 +152,8 @@ class MainActivity : Activity() {
             appendLine("event log: ${creature.learner.logPath}")
             appendLine()
             appendLine("WHAT IT HAS LEARNED")
-            append(creature.learner.report(System.currentTimeMillis()) { creature.thingName(it) })
+            append(creature.learner.report(System.currentTimeMillis(), { creature.thingName(it) }, { Things.describeKey(it) }))
+            creature.floorReport().takeIf { it.isNotEmpty() }?.let { appendLine("how it feels about the floor (-1 fears, +1 likes):"); appendLine(it) }
             appendLine()
             appendLine("TRANSCRIPT (newest last)")
             creature.transcript.recent(60).forEach { e ->
@@ -198,6 +203,37 @@ class MainActivity : Activity() {
     }
 
     private fun weight() = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+
+    /**
+     * Drop a thing in: a name for the person's own use, and the properties the
+     * creature will actually sense (as features it has no words for).
+     */
+    private fun askThing() {
+        fun spinner(none: String, options: List<String>) = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf(none) + options)
+        }
+        val name = EditText(this).apply { hint = "a name for you to tell it by (it cannot read it)" }
+        val hue = spinner("no colour", Things.HUES)
+        val size = spinner("any size", Things.SIZES)
+        val shape = spinner("no shape", Things.SHAPES)
+        val glows = CheckBox(this).apply { text = "glows" }
+        val soft = CheckBox(this).apply { text = "soft" }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 16, 40, 0)
+            listOf(name, hue, size, shape, glows, soft).forEach { addView(it) }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Drop a thing in")
+            .setView(form)
+            .setPositiveButton("OK") { _, _ ->
+                val props = Things.props(hue.selectedItemPosition - 1, size.selectedItemPosition - 1, shape.selectedItemPosition - 1, glows.isChecked, soft.isChecked)
+                val text = name.text.toString().trim().ifEmpty { "thing" }
+                creature.feed(text, props)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
 
     private fun askText(title: String, hint: String, onOk: (String) -> Unit) {
         val input = EditText(this).apply { this.hint = hint; gravity = Gravity.TOP }

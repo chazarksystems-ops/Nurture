@@ -14,8 +14,16 @@ data class Params(
     val unattendedFactor: Double = 0.6,
     /** A word is understood once its best referent reaches this strength... */
     val understoodAt: Double = 0.8,
-    /** ...and leads the runner-up by this much. */
+    /** ...and leads the runner-up by this much... */
     val understoodMargin: Double = 0.2,
+    /** ...and that referent was there for at least this share of the times the word was heard. */
+    val understoodShare: Double = 0.6,
+    /** An understood word is lost again if its strength falls below this... */
+    val loseAt: Double = 0.5,
+    /** ...or its share of hearings falls below this, or it starts pointing at something else. */
+    val loseShare: Double = 0.4,
+    /** How hard a poke on a said word pulls the word away from the thing it was said about. */
+    val correctRate: Double = 0.5,
     /** Habituation: the response to a repeated stimulus is multiplied by this each time. */
     val habDecay: Double = 0.7,
     /** Share of the lost response that comes back per minute of rest. */
@@ -40,6 +48,12 @@ class Word(val form: String) {
     var uses = 0
     var understoodNight = -1
     var saidNight = -1
+    /** The referent it settled on when it came to understand the word. */
+    var meaning: String? = null
+    /** Times it understood the word and then lost it again. */
+    var lost = 0
+    /** Corrections: times it was poked for using the word about a referent. */
+    val against = TreeMap<String, Int>()
     /** Association strength to each referent it has been heard with. */
     val v = TreeMap<String, Double>()
     /** Raw co-occurrence counts, kept as the evidence behind [v]. */
@@ -69,6 +83,10 @@ private class Hab { var h = 1.0; var last = 0L }
 class Mind(val params: Params = Params()) {
     val words = TreeMap<String, Word>()
     val touch = TreeMap<String, TouchStat>()
+    /** What it has come to feel about each feature of things: above 0 liked, below 0 feared. */
+    val prefs = TreeMap<String, ActionStat>()
+    /** The features of each thing it has met. Opaque keys: it knows them apart, not what they are. */
+    private val features = TreeMap<String, List<String>>()
     /** Action values, keyed "context|action". */
     val actions = TreeMap<String, ActionStat>()
     private val hab = TreeMap<String, Hab>()
@@ -82,6 +100,8 @@ class Mind(val params: Params = Params()) {
         if (e.type == "night") nights = (e.num("night") ?: (nights + 1L)).toInt()
         if (!params.plastic) return
         when (e.type) {
+            "item.drop" -> e.str("item")?.let { features[it] = e.strs("props").sorted() }
+            "feel" -> onFeel(e)
             "attend" -> e.str("target")?.let { habituate("see:$it", e.t) }
             "sense" -> e.str("stim")?.let { habituate("sense:$it", e.t) }
             "label" -> onLabel(e)
@@ -89,7 +109,7 @@ class Mind(val params: Params = Params()) {
             "marker" -> onMarker(e)
             "act" -> onAct(e)
             "night" -> e.strs("promoted").forEach { f ->
-                words[f]?.let { it.state = WordState.SAID; it.saidNight = nights }
+                words[f]?.takeIf { it.state == WordState.UNDERSTOOD }?.let { it.state = WordState.SAID; it.saidNight = nights }
             }
         }
     }
@@ -114,14 +134,31 @@ class Mind(val params: Params = Params()) {
                 val cur = w.v[r] ?: 0.0
                 w.v[r] = cur + rate * ((if (r in targets) 1.0 else 0.0) - cur)
             }
-            if (w.state == WordState.HEARD) {
-                val top = w.ranked()
-                val lead = top[0].second - (top.getOrNull(1)?.second ?: 0.0)
-                if (top[0].second >= params.understoodAt && lead >= params.understoodMargin) {
-                    w.state = WordState.UNDERSTOOD
-                    w.understoodNight = nights
-                }
+            judge(w)
+        }
+    }
+
+    /**
+     * Decides, from the evidence as it stands, whether a word is understood.
+     * It works both ways: a word that stops passing is lost again and has to
+     * be re-learned, whether or not it had already been said.
+     */
+    private fun judge(w: Word) {
+        val top = w.ranked()
+        if (top.isEmpty() || w.heard == 0) return
+        val (best, strength) = top[0]
+        val lead = strength - (top.getOrNull(1)?.second ?: 0.0)
+        val share = ((w.cooc[best] ?: 0) - (w.against[best] ?: 0)).toDouble() / w.heard
+        if (w.state == WordState.HEARD) {
+            if (strength >= params.understoodAt && lead >= params.understoodMargin && share >= params.understoodShare) {
+                w.state = WordState.UNDERSTOOD
+                w.understoodNight = nights
+                w.meaning = best
             }
+        } else if (strength < params.loseAt || share < params.loseShare || best != w.meaning) {
+            w.state = WordState.HEARD
+            w.understoodNight = -1; w.saidNight = -1; w.meaning = null
+            w.lost++
         }
     }
 
@@ -188,14 +225,46 @@ class Mind(val params: Params = Params()) {
         s.n++
     }
 
-    /** A pat or a poke on something it said: babble sounds gain or lose value, words gain a use. */
+    /**
+     * A pat or a poke on something it said. Babble sounds gain or lose value.
+     * For a word said about a thing, a pat confirms the link and a poke is a
+     * correction ("not that") that pulls the word away from the thing.
+     */
     private fun onMarker(e: Event) {
         val r = if (e.str("kind") == "pat") 1.0 else -1.0
+        val about = e.str("about")
         for (f in e.strs("forms")) {
             if (f in BABBLE) actions.getOrPut("babble|$f") { ActionStat() }.also { it.q += params.alpha * (r - it.q); it.n++ }
-            if (r > 0) words[f]?.let { it.uses++ }
+            val w = words[f] ?: continue
+            if (r > 0) w.uses++
+            if (about != null && about in w.v) {
+                val cur = w.v.getValue(about)
+                if (r > 0) w.v[about] = cur + params.alpha * (1.0 - cur)
+                else { w.v[about] = cur - params.correctRate * cur; w.against[about] = (w.against[about] ?: 0) + 1 }
+                judge(w)
+            }
         }
     }
+
+    // ---------------------------------------------------------------- likes and fears
+
+    /** Everything it can tell about a thing: its features, plus the thing itself. */
+    fun featuresOf(item: String): List<String> = (features[item] ?: emptyList()) + "id:$item"
+
+    /**
+     * Something felt good or bad while it was with a thing. The feeling is
+     * shared out over the thing's features (Rescorla-Wagner: only the part it
+     * did not already expect is learned), so it carries over to new things
+     * that share those features.
+     */
+    private fun onFeel(e: Event) {
+        val fs = featuresOf(e.str("item") ?: return)
+        val error = (e.num("outcome") ?: 0L) / 1000.0 - fs.sumOf { prefs[it]?.q ?: 0.0 }
+        for (f in fs) prefs.getOrPut(f) { ActionStat() }.also { it.q += params.alpha / fs.size * error; it.n++ }
+    }
+
+    /** How it expects a thing to feel, -1 feared to 1 liked. 0 for something with no familiar feature. */
+    fun liking(item: String): Double = featuresOf(item).sumOf { prefs[it]?.q ?: 0.0 }.coerceIn(-1.0, 1.0)
 
     fun q(ctx: String, action: String): Double = actions["$ctx|$action"]?.q ?: 0.0
 
@@ -212,24 +281,29 @@ class Mind(val params: Params = Params()) {
     /** Ablation: wipe what it learned about words, leaving everything else. For experiments only. */
     fun lesionWords() { words.clear() }
 
+    /** Ablation: wipe its likes and fears. For experiments only. */
+    fun lesionPrefs() { prefs.clear() }
+
     /** A fingerprint of the whole learned state, exact to the last bit. */
     fun digest(): String {
         fun bits(d: Double) = java.lang.Double.doubleToRawLongBits(d).toString(16)
         val sb = StringBuilder("nights=$nights;")
         for (w in words.values) {
-            sb.append("w:${w.form},${w.state},${w.heard},${w.uses},${w.understoodNight},${w.saidNight}")
-            w.v.forEach { (r, x) -> sb.append(",$r=${bits(x)}/${w.cooc[r] ?: 0}") }
+            sb.append("w:${w.form},${w.state},${w.heard},${w.uses},${w.understoodNight},${w.saidNight},${w.meaning},${w.lost}")
+            w.v.forEach { (r, x) -> sb.append(",$r=${bits(x)}/${w.cooc[r] ?: 0}/${w.against[r] ?: 0}") }
             sb.append(';')
         }
         touch.forEach { (g, s) -> sb.append("t:$g,${bits(s.valence)},${s.n};") }
         actions.forEach { (k, s) -> sb.append("a:$k,${bits(s.q)},${s.n};") }
+        prefs.forEach { (k, s) -> sb.append("p:$k,${bits(s.q)},${s.n};") }
+        features.forEach { (k, f) -> sb.append("f:$k=${f.joinToString(",")};") }
         hab.forEach { (k, s) -> sb.append("h:$k,${bits(s.h)},${s.last};") }
         return Canon.sha256(sb.toString())
     }
 
     companion object {
         /** Bump when [apply] changes meaning, so old logs are not replayed under new rules unnoticed. */
-        const val VERSION = "zero-0.1"
+        const val VERSION = "zero-0.2"
 
         /**
          * The sounds it can make from birth: a motor prior, like a baby's babble.

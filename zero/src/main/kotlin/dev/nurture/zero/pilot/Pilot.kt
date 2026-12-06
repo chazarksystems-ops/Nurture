@@ -44,6 +44,58 @@ enum class Agency(val what: String) {
     FROZEN("control: learning switched off"),
 }
 
+enum class Taste(val what: String) {
+    PAIRED("one feature goes with good feelings, another with bad"),
+    SHUFFLED("control: same feelings, handed out at random"),
+    FROZEN("control: learning switched off"),
+    LESIONED("control: trained, then likes and fears wiped"),
+}
+
+const val TASTE_THINGS = 12
+const val TASTE_VISITS = 40
+const val TASTE_TESTS = 40
+
+/**
+ * Likes and fears. Things carry four opaque features (one value each of
+ * four kinds). For each agent one random feature value is "good" and another
+ * of the same kind is "bad": being with a thing that has it feels good or bad.
+ * Test: brand-new things it has never met, half with the good feature and half
+ * with the bad. Does it expect the right feeling? Chance is 0.50. New things
+ * have new ids, so remembering individual things cannot help.
+ */
+fun runTaste(cond: Taste, seed: Long): Double {
+    val world = Rng(seed)
+    val tester = Rng(seed xor 0x7a57e)
+    val kinds = listOf("a", "b", "c", "d")
+    fun thing(rng: Rng, force: String? = null): List<String> =
+        kinds.map { k -> if (force != null && force.startsWith("$k:")) force else "$k:${rng.nextInt(3)}" }
+    val kind = kinds[world.nextInt(kinds.size)]
+    val good = "$kind:0"; val bad = "$kind:1"
+    val learner = Learner.open(null, Params(plastic = cond != Taste.FROZEN))
+    var t = 1_000L
+    val things = List(TASTE_THINGS) { i -> "t$i" to thing(world, if (i % 3 == 0) good else if (i % 3 == 1) bad else "$kind:2") }
+    things.forEach { (id, props) -> learner.drop(id, t++, props) }
+    repeat(TASTE_VISITS) {
+        t += 15_000
+        val (id, props) = things[world.nextInt(things.size)]
+        val real = if (good in props) 1000L else if (bad in props) -1000L else 0L
+        val random = listOf(1000L, -1000L, 0L)[world.nextInt(3)]
+        learner.attend(id, "own", t)
+        learner.feel(id, if (cond == Taste.SHUFFLED) random else real, "pilot", t + 1)
+    }
+    if (cond == Taste.LESIONED) learner.mind.lesionPrefs()
+    var right = 0
+    repeat(TASTE_TESTS) { i ->
+        val wantGood = i % 2 == 0
+        val id = "new$i"
+        learner.drop(id, t++, thing(tester, if (wantGood) good else bad))   // meeting a thing teaches nothing by itself
+        val liking = learner.mind.liking(id)
+        val saysGood = if (liking == 0.0) tester.nextInt(2) == 0 else liking > 0
+        if (saysGood == wantGood) right++
+    }
+    return right.toDouble() / TASTE_TESTS
+}
+
 class GroundingResult(val pre: Double, val post: Double, val understood: Int, val said: Int)
 
 private fun symbols(rng: Rng): List<String> {
@@ -145,7 +197,7 @@ fun main(args: Array<String>) {
     println()
     println("$LABEL_EPISODES naming episodes, then one night, then $TEST_TRIALS test trials per agent.")
     println()
-    println("| Condition | What happens | Mean after | SD | Min | Max | Mean before | Understood | Said after night |")
+    println("| Condition | What happens | Mean after | SD | Min | Max | Mean before | Understood at the end | Said after night |")
     println("|---|---|---|---|---|---|---|---|---|")
     for (c in Grounding.values()) {
         val rs = seeds.map { runGrounding(c, it) }
@@ -161,4 +213,12 @@ fun main(args: Array<String>) {
     println(row("contingent", Agency.CONTINGENT.what, contingent.map { it.first }))
     println(row("yoked", Agency.YOKED.what, seeds.mapIndexed { i, s -> runAgency(Agency.YOKED, s, contingent[i].second).first }))
     println(row("frozen", Agency.FROZEN.what, seeds.map { runAgency(Agency.FROZEN, it).first }))
+    println()
+    println("## 3. Likes and fears (share of never-seen things whose feeling it expects correctly, chance 0.50)")
+    println()
+    println("$TASTE_THINGS things, $TASTE_VISITS visits, then $TASTE_TESTS brand-new things per agent.")
+    println()
+    println("| Condition | What happens | Mean | SD | Min | Max |")
+    println("|---|---|---|---|---|---|")
+    for (c in Taste.values()) println(row(c.name.lowercase(), c.what, seeds.map { runTaste(c, it) }))
 }

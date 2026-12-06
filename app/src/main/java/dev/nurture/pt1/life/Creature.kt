@@ -36,7 +36,7 @@ import java.io.File
 data class Bubble(val hash: String, val text: String, val kind: EntryKind, val tag: String? = null, val timeMs: Long = 0L)
 
 /** Something dropped into the terrarium and how often the creature has looked at it. */
-data class FloorItem(val hash: String, val text: String, var looks: Int = 0)
+data class FloorItem(val hash: String, val text: String, var looks: Int = 0, val props: List<String> = emptyList())
 
 data class UiState(
     val bubbles: List<Bubble> = emptyList(),
@@ -114,6 +114,8 @@ class Creature(private val context: Context) {
     private var lastTouchThoughtMs = 0L
     /** The floor item it is looking at. It stays on it until its next idle moment, so a word can be timed to its gaze. */
     private var attending: FloorItem? = null
+    /** The thing it was looking at when it made each recent sound, so a pat or a poke can be about that thing. */
+    private val saidAbout = HashMap<String, String>()
     private var reviewing = false
     private var reviewAnswer: CompletableDeferred<Unit>? = null
     private var lastWantTryMs = 0L
@@ -154,18 +156,23 @@ class Creature(private val context: Context) {
 
     // ---------------------------------------------------------------- care
 
-    /** Drop a thing into the terrarium. To the creature it is a new opaque thing: it cannot read it. */
-    fun feed(text: String) = scope.launch {
+    /**
+     * Drop a thing into the terrarium. To the creature it is a new opaque thing
+     * with some opaque features: it cannot read the name or the properties.
+     */
+    fun feed(name: String, props: List<String> = emptyList()) = scope.launch {
         tick()
+        // The label carries the properties so they can be seen on the floor. Same label, same thing.
+        val text = if (props.isEmpty()) name else "$name (${Things.describe(props)})"
         val isNew = floor.none { it.text.equals(text, ignoreCase = true) } &&
             transcript.recent(500).none { it.kind == EntryKind.ITEM && it.text.equals(text, ignoreCase = true) }
         drives.energy += if (isNew) Settings.FEED_ENERGY else Settings.FEED_REPEAT_ENERGY
         if (isNew) drives.curiosity += Settings.FEED_NEW_CURIOSITY
         drives.clamp()
         val e = record(EntryKind.ITEM, text)
-        learner.drop(refOf(text), System.currentTimeMillis())
+        learner.drop(refOf(text), System.currentTimeMillis(), props)
         thingNames[refOf(text)] = text
-        floor.add(FloorItem(e.hash, text))
+        floor.add(FloorItem(e.hash, text, props = props))
         saveFloor()
         if (!drives.asleep) express(Expression.PERK)
         publish()
@@ -199,7 +206,8 @@ class Creature(private val context: Context) {
         val alreadyMarked = transcript.recent(60).any { (it.kind == EntryKind.PAT || it.kind == EntryKind.POKE) && it.ref == bubble.hash }
         if (bubble.tag != null || alreadyMarked) return@launch
         record(if (pat) EntryKind.PAT else EntryKind.POKE, bubble.text, ref = bubble.hash)
-        learner.marker(pat, bubble.text.split(" ").filter { it.isNotBlank() }, System.currentTimeMillis())
+        // If it said this about a thing, a pat confirms the word for that thing and a poke corrects it.
+        learner.marker(pat, bubble.text.split(" ").filter { it.isNotBlank() }, System.currentTimeMillis(), about = saidAbout[bubble.hash])
         if (_ui.value.review?.hash == bubble.hash) reviewAnswer?.complete(Unit)
         drives.social -= 5.0
         drives.clamp()
@@ -229,6 +237,8 @@ class Creature(private val context: Context) {
             else -> 300L
         }
         val r = learner.touch(gesture, felt, now)
+        // What it feels while it is with a thing rubs off on the thing, and on things like it.
+        attending?.let { learner.feel(refOf(it.text), (felt * r.gain).toLong(), "touch", now) }
         express(when {
             r.gain < Settings.ZERO_BORED_BELOW -> Expression.YAWN
             r.valence < -0.2 -> Expression.FLINCH
@@ -250,6 +260,8 @@ class Creature(private val context: Context) {
     private fun shaken() {
         if (drives.asleep) return
         val gain = learner.sense("shake", System.currentTimeMillis())
+        // A fright while it is with a thing makes it wary of the thing, and of things like it.
+        attending?.let { learner.feel(refOf(it.text), (-1000 * gain).toLong(), "shake", System.currentTimeMillis()) }
         // A shake it has felt many times in a row stops being startling.
         express(if (gain < Settings.ZERO_BORED_BELOW) Expression.LOOK else Expression.STARTLE)
         drives.stress += 3.0 * gain
@@ -291,6 +303,7 @@ class Creature(private val context: Context) {
         val target = if (turn) heard.lookAt?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } } else null
         if (target != null) lookAt(target, "word")
         if (heard.newlyUnderstood.isNotEmpty()) record(EntryKind.NOTE, "Understands now: ${heard.newlyUnderstood.joinToString(", ")}")
+        if (heard.lost.isNotEmpty()) record(EntryKind.NOTE, "No longer sure of: ${heard.lost.joinToString(", ")}")
         speak(EntryKind.TALK_OUT, replyTo, quiet = true)
         express(when {
             heard.newlyUnderstood.isNotEmpty() -> Expression.EXCITED
@@ -414,7 +427,8 @@ class Creature(private val context: Context) {
         if (floor.isNotEmpty() && Math.random() * 100 < drives.curiosity + 20) {
             // It goes for whatever is still most novel to it; a familiar thing holds less interest.
             val nowLook = System.currentTimeMillis()
-            val item = floor.maxByOrNull { learner.novelty(refOf(it.text), nowLook) }!!
+            // It is drawn to what it likes and keeps away from what it fears.
+            val item = floor.maxByOrNull { learner.novelty(refOf(it.text), nowLook) + learner.liking(refOf(it.text)) }!!
             options += Notice("looked at a thing: \"${item.text.take(80)}\"", item = item, weight = 4)
         }
         senses.lightWord()?.let { now ->
@@ -446,10 +460,14 @@ class Creature(private val context: Context) {
         tick()
         if (drives.asleep) return null   // it was tucked in while this moment waited its turn
         var novelty = 0.0
-        notice.item?.let { novelty = lookAt(it, "own") }
+        var liking = 0.0
+        notice.item?.let { novelty = lookAt(it, "own"); liking = learner.liking(refOf(it.text)) }
+        if (liking < -Settings.ZERO_FEELING_SHOWS) { drives.stress += 2.0; drives.clamp() }
         val (entry, wasWord) = speak(notice.kind, replyTo, quiet = true)
         express(when {
             wasWord -> Expression.EXCITED               // it said a real word
+            liking < -Settings.ZERO_FEELING_SHOWS -> Expression.FLINCH   // something it has come to fear
+            liking > Settings.ZERO_FEELING_SHOWS -> Expression.HAPPY     // something it has come to like
             novelty > 0.6 -> Expression.CURIOUS         // something still new to it
             else -> Expression.BLIP
         })
@@ -473,6 +491,7 @@ class Creature(private val context: Context) {
     private fun speak(kind: EntryKind, replyTo: String? = null, quiet: Boolean = false): Pair<Entry, Boolean> {
         val u = learner.utter(attending?.let { refOf(it.text) }, rng, System.currentTimeMillis())
         val entry = record(kind, u.forms.joinToString(" "), ref = replyTo ?: attending?.hash)
+        attending?.let { saidAbout[entry.hash] = refOf(it.text); if (saidAbout.size > 200) saidAbout.clear() }
         if (!quiet) { express(if (u.isWord) Expression.EXCITED else Expression.BLIP); publish() }
         return entry to u.isWord
     }
@@ -531,15 +550,19 @@ class Creature(private val context: Context) {
         val arr = runCatching { JSONArray(prefs.getString("floor", "[]")) }.getOrNull() ?: JSONArray()
         return MutableList(arr.length()) { i ->
             val o = arr.getJSONObject(i)
-            FloorItem(o.getString("hash"), o.getString("text"), o.optInt("looks"))
+            val p = o.optJSONArray("props") ?: JSONArray()
+            FloorItem(o.getString("hash"), o.getString("text"), o.optInt("looks"), List(p.length()) { p.getString(it) })
         }
     }
 
     private fun saveFloor() {
         val arr = JSONArray()
-        floor.forEach { arr.put(JSONObject().put("hash", it.hash).put("text", it.text).put("looks", it.looks)) }
+        floor.forEach { arr.put(JSONObject().put("hash", it.hash).put("text", it.text).put("looks", it.looks).put("props", JSONArray(it.props))) }
         prefs.edit().putString("floor", arr.toString()).apply()
     }
+
+    /** How it feels about each thing on the floor right now, for the science kit. */
+    fun floorReport(): String = _ui.value.floor.joinToString("\n") { "%s  %+.2f".format(it.text, learner.liking(refOf(it.text))) }
 
     /** The name the science kit shows for a thing id. */
     fun thingName(ref: String): String = thingNames[ref] ?: ref
