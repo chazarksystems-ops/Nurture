@@ -12,15 +12,12 @@ planning stage. Checked on 6 Dec 2026 against every earlier copy of the work.
 | Ghost body (shader head, rope tail, sparks) | `app/.../ui/GhostBody.kt`, `ui/TerrariumView.kt` | From `main`, identical to the last version made. Never compiled or seen on a phone |
 | Near-zero learner (event log, word ledger, touch, babble, sleep settling) | `zero/` | 18 tests pass. Compiled and run headless only |
 | Words can be lost again; things with properties; likes and fears | `zero/`, `app/.../life/Creature.kt`, `life/Things.kt`, `MainActivity.kt` | Learner tested. App side never compiled |
+| Ink body: the creature's tail as smoke in a small fluid tank (OpenGL ES 3.0, ported from the user's Ink-Water tank) | `app/.../ui/ink/`, `docs/near-zero/INK_BODY.md` | Shaders checked in WebGL2; Kotlin type-checked against the Android API. Never run on a phone |
 | Headless pilot and its receipt | `zero/.../pilot/`, `docs/near-zero/pilot-receipt.md` | Exploratory run, no thresholds frozen |
 | Design overview, GDD, pt1 design spec, interaction and teaching spec | `docs/design/`, `docs/specs/` | From `main` |
 | License (PolyForm Noncommercial 1.0.0) | `LICENSE` | From `main` |
 
 `main` has nothing this branch lacks: the branch is `main` plus the commits above.
-
-## Still to land
-
-- The ink-water fluid body (OpenGL ES), being ported onto this branch as the creature's body.
 
 ## Not in the branch, on purpose
 
@@ -29,7 +26,7 @@ planning stage. Checked on 6 Dec 2026 against every earlier copy of the work.
 
 ## Before the V4 build
 
-1. Nothing on the Android side of this branch has been compiled since the learner went in. A first build on a PC with the Android SDK is the first check.
-2. The ghost body and the ink body both replace how the creature is drawn. V4 planning has to pick one or say how they combine.
+1. Nothing on the Android side of this branch has been built with the Android SDK since the learner went in. All app Kotlin was type-checked in the cloud against the Android API (Robolectric's android-all 16 jar) with no errors, which is not a real build. A first build on a PC is the first check.
+2. The ghost body and the ink body combine: with the ink body on (the default), the shader draws only the head and the tail is smoke in the tank; with it off, or on a phone that cannot run it, the shader draws the whole ghost. V4 planning can still choose one.
 3. The LLM code (`brain/`, `third_party/llama.cpp`, `WordBook.kt`) is unused here. Keep it as the comparison arm on `main`, or remove it from this branch.
 4. Two logs run side by side: the old transcript and the new verified event log.

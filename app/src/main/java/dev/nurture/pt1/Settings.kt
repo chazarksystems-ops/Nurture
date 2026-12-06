@@ -20,6 +20,31 @@ object Settings {
     const val ZERO_FEELING_SHOWS = 0.3
     // The learning rates and thresholds themselves live in the :zero module (Params).
 
+    // --- Ink body: the creature as smoke in a small fluid tank (OpenGL ES 3.0) ---
+    // Ported from the user's Ink-Water tank. Every number here is a starting guess to tune by eye.
+    /** On by default; the Kit can turn it off. Falls back to the shader tail if the phone cannot run it. */
+    const val INK_ON_BY_DEFAULT = true
+    /** The tank's grid grows finer with age: low, medium, high, ultra from these many full nights. */
+    val INK_DETAIL_AT_NIGHTS = intArrayOf(0, 3, 7, 14)
+    const val INK_FPS_AWAKE = 60
+    const val INK_FPS_ASLEEP = 30
+    /** How much smoke it pours (1 = default). */
+    const val INK_POUR = 1.0f
+    /** How hard the smoke is pushed out along its tail (1 = default). */
+    const val INK_PUSH = 1.0f
+    /** How fast the smoke fades, per second, before loneliness and tiredness add to it. */
+    const val INK_FADE = 0.6f
+    /** How strongly its moving body pushes the water. */
+    const val INK_STIR = 0.08f
+    /** Weight of the smoke: > 0 sinks, < 0 rises. Calm it trails down, stressed it rises, asleep it settles. */
+    const val INK_SINK_CALM = 14f
+    const val INK_SINK_STRESSED = -30f
+    const val INK_SINK_ASLEEP = 30f
+    const val INK_SMOKE_DENSITY = 1.6f
+    const val INK_INK_DENSITY = 3.4f
+    /** Depth shading (0 = flat). */
+    const val INK_SHADE = 1.0f
+
     // --- A creature, not a chatbot (the LLM arm on main; mostly unused on this branch) ---
     /** Words it can string together when newborn. Enforced by a grammar, not by asking nicely. */
     const val WORDS_AT_BIRTH = 4

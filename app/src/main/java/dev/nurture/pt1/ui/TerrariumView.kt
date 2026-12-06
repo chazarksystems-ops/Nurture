@@ -21,6 +21,7 @@ import dev.nurture.pt1.life.Drives
 import dev.nurture.pt1.life.EntryKind
 import dev.nurture.pt1.life.FloorItem
 import dev.nurture.pt1.life.UiState
+import dev.nurture.pt1.ui.ink.InkInput
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -35,6 +36,10 @@ import kotlin.math.sin
  * Tap a thought to pat it, press and hold to poke it, tap the creature to touch it.
  * On Android 13+ the body is a small glowing ghost drawn by a shader ([GhostBody]);
  * older phones get the plain blob. The full ghost is a separate PC build.
+ *
+ * With the ink tank on ([ink] set), an [dev.nurture.pt1.ui.ink.InkView] sits behind this
+ * view: this view then draws no background, the shader draws only the head, and the
+ * tail is real smoke poured into the tank. Dragging a finger through the water stirs it.
  */
 class TerrariumView(context: Context) : View(context) {
     var onPat: ((Bubble) -> Unit)? = null
@@ -46,6 +51,9 @@ class TerrariumView(context: Context) : View(context) {
     var onWhy: ((Bubble) -> Unit)? = null
     /** Tap a thing on the floor: the naming game. */
     var onItemTapped: ((FloorItem) -> Unit)? = null
+
+    /** The ink tank behind this view, or null to draw the plain background and shader tail. */
+    var ink: InkInput? = null
 
     private var state = UiState()
     private var drives = Drives()
@@ -90,6 +98,12 @@ class TerrariumView(context: Context) : View(context) {
     private var tailReady = false
     private val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 255, 255, 255) }
     private var hover = -1f
+    private var lastBodyX = Float.NaN
+    private var lastBodyY = 0f
+    private var lastBodyMs = 0L
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var lastTouchMs = 0L
     private val hsv = FloatArray(3)
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
@@ -138,14 +152,67 @@ class TerrariumView(context: Context) : View(context) {
     fun express(e: Expression) {
         emote = e
         emoteStartMs = SystemClock.uptimeMillis()
+        ink?.let { burst(it, e) }
         invalidate()
+    }
+
+    /** Some movements also move the water: a flinch puffs, joy swirls, a yawn sighs out a cloud. */
+    private fun burst(ink: InkInput, e: Expression) {
+        if (width == 0 || height == 0 || bodyR <= 1f) return
+        val w = width.toFloat(); val h = height.toFloat()
+        val x = bodyX / w; val y = 1f - bodyY / h
+        val r = bodyR / h
+        val rgb = bodyPaint.color
+        val cr = Color.red(rgb) / 255f; val cg = Color.green(rgb) / 255f; val cb = Color.blue(rgb) / 255f
+        fun ring(n: Int, speed: Float, tangential: Float, dye: Float, at: Float) {
+            for (i in 0 until n) {
+                val a = 2f * PI.toFloat() * i / n
+                val ox = cos(a); val oy = sin(a)
+                val vx = ox * speed - oy * tangential
+                val vy = oy * speed + ox * tangential
+                ink.push(InkInput.Splat(x + ox * r * at * h / w, y + oy * r * at, vx * h / w, vy, cr * dye, cg * dye, cb * dye, r * 0.35f))
+            }
+        }
+        when (e) {
+            Expression.STARTLE, Expression.FLINCH -> ring(8, 0.9f, 0f, 0.25f, 1.1f)
+            Expression.HAPPY, Expression.EXCITED -> ring(6, 0.1f, 0.8f, 0.2f, 1.2f)
+            Expression.SQUISH -> { ring(2, 0.7f, 0f, 0.15f, 1.0f) }
+            Expression.YAWN -> ink.push(InkInput.Splat(x, y + r * 0.9f, 0f, 0.35f, cr * 0.6f, cg * 0.6f, cb * 0.6f, r * 0.6f))
+            Expression.PERK, Expression.CURIOUS -> ink.push(InkInput.Splat(x, y + r, 0f, 0.4f, 0f, 0f, 0f, r * 0.8f))
+            else -> {}
+        }
     }
 
     private fun bubbleAt(x: Float, y: Float): Bubble? =
         bubbleRects.firstOrNull { (r, _) -> x > r.left - 24 && x < r.right + 24 && y > r.top - 24 && y < r.bottom + 24 }?.second
 
     @Suppress("ClickableViewAccessibility")
-    override fun onTouchEvent(event: MotionEvent): Boolean = gestures.onTouchEvent(event)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        ink?.let { stir(it, event) }
+        return gestures.onTouchEvent(event)
+    }
+
+    /** A finger dragged through the water pushes it, and leaves a faint warm trace of its own. */
+    private fun stir(ink: InkInput, e: MotionEvent) {
+        val w = width.toFloat(); val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { lastTouchX = e.x; lastTouchY = e.y; lastTouchMs = e.eventTime }
+            MotionEvent.ACTION_MOVE -> {
+                val dt = ((e.eventTime - lastTouchMs) / 1000f).coerceAtLeast(0.008f)
+                val dx = e.x - lastTouchX; val dy = e.y - lastTouchY
+                if (hypot(dx, dy) < 2f) return
+                val steps = (hypot(dx, dy) / (h * 0.01f)).toInt().coerceIn(1, 8)
+                for (i in 1..steps) {
+                    val t = i.toFloat() / steps
+                    val px = lastTouchX + dx * t; val py = lastTouchY + dy * t
+                    ink.push(InkInput.Splat(px / w, 1f - py / h, dx / w / dt * 0.5f / steps, -dy / h / dt * 0.5f / steps,
+                        0.05f, 0.042f, 0.03f, 0.022f))
+                }
+                lastTouchX = e.x; lastTouchY = e.y; lastTouchMs = e.eventTime
+            }
+        }
+    }
 
     // ------------------------------------------------------------------ drawing
 
@@ -155,8 +222,15 @@ class TerrariumView(context: Context) : View(context) {
         val t = now / 1000f
         val asleep = state.asleep
 
-        canvas.drawColor(if (asleep) Color.rgb(12, 14, 26) else Color.rgb(24, 32, 30))
+        val back = if (asleep) Color.rgb(12, 14, 26) else Color.rgb(24, 32, 30)
         val floorTop = h * 0.82f
+        val tank = ink
+        if (tank == null) canvas.drawColor(back)
+        else {
+            // the tank behind draws the water; this view stays see-through above the floor
+            tank.bgR = Color.red(back) / 255f; tank.bgG = Color.green(back) / 255f; tank.bgB = Color.blue(back) / 255f
+            tank.floor = 1f - floorTop / h
+        }
         floorPaint.color = if (asleep) Color.rgb(28, 32, 44) else Color.rgb(48, 58, 52)
         canvas.drawRect(0f, floorTop, w, h, floorPaint)
         drawFloor(canvas, floorTop, w)
@@ -254,14 +328,17 @@ class TerrariumView(context: Context) : View(context) {
 
         val wobble = 0.04f + stress * 0.12f
         val reach = 1f + curiosity * 0.18f     // curious: stretches upward
+        val inkOn = ink != null
+        if (inkOn || ghostOn) swingTail(cx, cy + r * 0.45f * sy, tail * r / 5f, r, t, (0.25f + stress * 0.6f).coerceIn(0f, 1f), floorTop, asleep)
+        ink?.let { publish(it, cx, cy, r, now, energy, curiosity, lonely, stress, asleep, w) }
         if (ghostOn && Build.VERSION.SDK_INT >= 33) {
             val lk = look!!
+            lk.tail = !inkOn
             lk.color = bodyPaint.color
             lk.sx = sx; lk.sy = sy; lk.reach = reach
             lk.wisp = (0.25f + stress * 0.6f + (if (thinking) 0.15f else 0f)).coerceIn(0f, 1f)
             lk.glow = if (asleep) 0.35f else (0.45f + energy * 0.55f + env * 0.15f).coerceIn(0f, 1.2f)
             lk.alpha = if (asleep) 0.8f else (0.95f - lonely * 0.3f).coerceIn(0.5f, 1f)   // lonely: fades a little
-            swingTail(cx, cy + r * 0.45f * sy, tail * r / 5f, r, t, lk.wisp, floorTop, asleep)
             for (i in 0 until 6) { lk.joints[i * 2] = tailX[i]; lk.joints[i * 2 + 1] = tailY[i] }
             ghost!!.draw(c, cx, cy, r, (now - bornMs) / 1000f, lk)
         }
@@ -326,6 +403,28 @@ class TerrariumView(context: Context) : View(context) {
             glyphPaint.textSize = if (asleep) 44f + gp * 30f else 72f
             c.drawText(glyph, cx + r * 0.75f + (if (asleep) gp * r * 0.4f else 0f), headTop - r * 0.15f - gp * r * 0.6f, glyphPaint)
         }
+    }
+
+    /** Hand the tank this frame's creature: where it is, how it moves, its colour and mood. */
+    private fun publish(ink: InkInput, cx: Float, cy: Float, r: Float, now: Long,
+                        energy: Float, curiosity: Float, lonely: Float, stress: Float, asleep: Boolean, w: Float) {
+        val h = height.toFloat()
+        if (h <= 0f) return
+        var vx = 0f; var vy = 0f
+        if (!lastBodyX.isNaN() && now > lastBodyMs) {
+            val dt = ((now - lastBodyMs) / 1000f).coerceAtLeast(0.008f)
+            vx = (cx - lastBodyX) / w / dt
+            vy = -(cy - lastBodyY) / h / dt
+        }
+        lastBodyX = cx; lastBodyY = cy; lastBodyMs = now
+        val joints = FloatArray(12)
+        for (i in 0 until 6) { joints[i * 2] = tailX[i] / w; joints[i * 2 + 1] = 1f - tailY[i] / h }
+        val c = bodyPaint.color
+        ink.body = InkInput.Body(
+            cx / w, 1f - cy / h, r / h, vx, vy, joints,
+            Color.red(c) / 255f, Color.green(c) / 255f, Color.blue(c) / 255f,
+            energy, curiosity, lonely, stress, asleep, nights,
+        )
     }
 
     /** One step of the tail rope: joint 0 is pinned under the head, the rest follow. */

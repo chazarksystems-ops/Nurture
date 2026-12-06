@@ -1,0 +1,51 @@
+package dev.nurture.pt1.ui.ink
+
+/**
+ * What the UI thread tells the tank. The terrarium writes it about 30 times a
+ * second; the GL thread reads it every frame. Positions are 0..1 of the view with
+ * y pointing UP; speeds are view-fractions per second; dye is 0..1 RGB light colour.
+ */
+class InkInput {
+    /** One snapshot of the creature, replaced whole so the GL thread never sees half of one. */
+    class Body(
+        val x: Float, val y: Float,
+        /** Head radius as a fraction of the view's height. */
+        val r: Float,
+        val vx: Float, val vy: Float,
+        /** Six tail joints from the head down, x,y pairs, same units as [x], [y]. */
+        val joints: FloatArray,
+        val red: Float, val green: Float, val blue: Float,
+        val energy: Float, val curiosity: Float, val lonely: Float, val stress: Float,
+        val asleep: Boolean,
+        /** Full nights slept: the tank's detail and liveliness grow with it. */
+        val nights: Int,
+    )
+
+    class Splat(val x: Float, val y: Float, val vx: Float, val vy: Float, val r: Float, val g: Float, val b: Float, val radius: Float)
+
+    @Volatile var body: Body? = null
+    /** 0 = smoke (light in a dark tank), 1 = ink (dark ink in pale water). */
+    @Volatile var look = 0
+    /** The floor line, 0..1 from the bottom: the tank's only solid. */
+    @Volatile var floor = 0.18f
+    @Volatile var bgR = 24 / 255f
+    @Volatile var bgG = 32 / 255f
+    @Volatile var bgB = 30 / 255f
+    /** Highest grid the creature may grow into (the user's cap). */
+    @Volatile var maxDetail = InkSim.Detail.ULTRA
+    /** Set by the user to wipe the tank. */
+    @Volatile var clearRequested = false
+
+    private val queue = ArrayList<Splat>()
+
+    /** A one-off push or puff: a touch, a flinch, a happy swirl. */
+    fun push(s: Splat) = synchronized(queue) { if (queue.size < 256) queue += s }
+
+    fun drain(into: MutableList<Splat>) = synchronized(queue) { into += queue; queue.clear() }
+
+    // ---- frame statistics, written by the GL thread, shown in the Kit
+    @Volatile var statFps = 0f
+    @Volatile var statFrameMs = 0f
+    @Volatile var statDetail = ""
+    @Volatile var statStatus = "starting"
+}

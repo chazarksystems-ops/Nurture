@@ -1,0 +1,371 @@
+package dev.nurture.pt1.ui.ink
+
+/**
+ * The fluid's GPU programs, OpenGL ES 3.0 (GLSL ES 3.00).
+ *
+ * Ported pass for pass from the user's Ink-Water browser tank (stable fluids on a
+ * staggered grid, MacCormack ink advection, vorticity confinement, multigrid
+ * pressure). Changes for the creature: the display has a second look ("smoke":
+ * coloured light on a dark tank), and the background colour comes from the scene.
+ *
+ * Every string here is also valid WebGL2, which is how they were checked in the cloud.
+ */
+internal object InkShaders {
+
+    const val VERT = """#version 300 es
+precision highp float;
+in vec2 aPos;
+uniform vec2 texel;
+out vec2 vUv;
+out vec2 vL;
+out vec2 vR;
+out vec2 vT;
+out vec2 vB;
+void main () {
+  vUv = aPos * 0.5 + 0.5;
+  vL = vUv - vec2(texel.x, 0.0);
+  vR = vUv + vec2(texel.x, 0.0);
+  vT = vUv + vec2(0.0, texel.y);
+  vB = vUv - vec2(0.0, texel.y);
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}"""
+
+    private const val HEAD = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 vUv;
+in vec2 vL;
+in vec2 vR;
+in vec2 vT;
+in vec2 vB;
+out vec4 fragColor;
+"""
+
+    // The velocity grid is staggered: x is the speed through a cell's left edge,
+    // y the speed through its bottom edge.
+    private const val VEL_AT = """
+uniform sampler2D uVelocity;
+uniform vec2 simTexel;
+vec2 velAt (vec2 uv) {
+  return vec2(texture(uVelocity, uv + vec2(0.5 * simTexel.x, 0.0)).x,
+              texture(uVelocity, uv + vec2(0.0, 0.5 * simTexel.y)).y);
+}
+"""
+
+    // Trace back along the flow, never through a solid (the floor).
+    private const val TRACE = """
+vec2 traceBack (vec2 uv, float dt) {
+  vec2 d = -dt * velAt(uv) * simTexel;
+  float n = clamp(ceil(length(d / simTexel) * 2.0), 1.0, 32.0);
+  vec2 last = uv;
+  for (int i = 1; i <= 32; i++) {
+    if (float(i) > n) break;
+    vec2 q = uv + d * (float(i) / n);
+    if (texture(uMask, q).r >= 0.5) return last;
+    last = q;
+  }
+  return last;
+}
+"""
+
+    /** A soft Gaussian blob of velocity or ink. */
+    const val SPLAT = HEAD + """
+uniform sampler2D uTarget;
+uniform sampler2D uMask;
+uniform float aspect;
+uniform vec2 point;
+uniform vec3 value;
+uniform float radius;
+uniform float cap;
+void main () {
+  vec2 p = vUv - point;
+  p.x *= aspect;
+  vec3 add = exp(-dot(p, p) / radius) * value;
+  vec3 base = texture(uTarget, vUv).xyz;
+  vec3 result = clamp(base + add, -cap, cap);
+  result *= 1.0 - step(0.5, texture(uMask, vUv).r);
+  fragColor = vec4(result, 1.0);
+}"""
+
+    /** Semi-Lagrangian advection of ink (one leg of MacCormack, or the plain step). */
+    const val ADVECT = HEAD + """
+uniform sampler2D uSource;
+uniform sampler2D uMask;
+uniform vec2 srcTexel;
+uniform float dt;
+uniform float decay;
+uniform float diffusion;
+""" + VEL_AT + TRACE + """
+void main () {
+  vec2 coord = traceBack(vUv, dt);
+  vec4 result = texture(uSource, coord);
+  if (diffusion > 0.0) {
+    vec4 around = texture(uSource, coord - vec2(srcTexel.x, 0.0)) + texture(uSource, coord + vec2(srcTexel.x, 0.0))
+                + texture(uSource, coord - vec2(0.0, srcTexel.y)) + texture(uSource, coord + vec2(0.0, srcTexel.y));
+    result = max(result + diffusion * dt * (around - 4.0 * result), 0.0);
+  }
+  result /= 1.0 + decay * dt;
+  result *= 1.0 - step(0.5, texture(uMask, vUv).r);
+  fragColor = result;
+}"""
+
+    /** Advection of the velocity field itself, each component from its own cell edge. */
+    const val ADVECT_VELOCITY = HEAD + VEL_AT + """
+uniform float dt;
+void main () {
+  vec2 hx = vec2(0.5 * simTexel.x, 0.0);
+  vec2 hy = vec2(0.0, 0.5 * simTexel.y);
+  vec2 pu = vUv - hx;
+  vec2 pv = vUv - hy;
+  float u = texture(uVelocity, pu - dt * velAt(pu) * simTexel + hx).x;
+  float v = texture(uVelocity, pv - dt * velAt(pv) * simTexel + hy).y;
+  fragColor = vec4(u, v, 0.0, 1.0);
+}"""
+
+    /** MacCormack correction, limited to the four source texels so it never overshoots. */
+    const val MACCORMACK = HEAD + """
+uniform sampler2D uSource;
+uniform sampler2D uHat;
+uniform sampler2D uBack;
+uniform sampler2D uMask;
+uniform vec2 srcTexel;
+uniform float dt;
+uniform float decay;
+uniform float diffusion;
+""" + VEL_AT + TRACE + """
+void main () {
+  vec2 coord = traceBack(vUv, dt);
+  vec2 base = (floor(coord / srcTexel - 0.5) + 0.5) * srcTexel;
+  vec4 a = texture(uSource, base);
+  vec4 b = texture(uSource, base + vec2(srcTexel.x, 0.0));
+  vec4 c = texture(uSource, base + vec2(0.0, srcTexel.y));
+  vec4 d = texture(uSource, base + srcTexel);
+  vec4 lo = min(min(a, b), min(c, d));
+  vec4 hi = max(max(a, b), max(c, d));
+  vec4 result = texture(uHat, vUv) + 0.5 * (texture(uSource, vUv) - texture(uBack, vUv));
+  result = clamp(result, lo, hi);
+  vec4 around = texture(uHat, vL) + texture(uHat, vR) + texture(uHat, vT) + texture(uHat, vB);
+  result += diffusion * dt * (around - 4.0 * texture(uHat, vUv));
+  result = max(result, 0.0) / (1.0 + decay * dt);
+  result *= 1.0 - step(0.5, texture(uMask, vUv).r);
+  fragColor = result;
+}"""
+
+    const val CURL = HEAD + """
+uniform sampler2D uVelocity;
+void main () {
+  vec2 C = texture(uVelocity, vUv).xy;
+  float L = texture(uVelocity, vL).y;
+  float B = texture(uVelocity, vB).x;
+  fragColor = vec4((C.y - L) - (C.x - B), 0.0, 0.0, 1.0);
+}"""
+
+    /**
+     * Vorticity confinement plus the weight of the ink. [sink] > 0 makes ink sink,
+     * < 0 makes it rise like warm smoke.
+     */
+    const val FORCES = HEAD + """
+uniform sampler2D uVelocity;
+uniform sampler2D uCurl;
+uniform sampler2D uDye;
+uniform float curlStrength;
+uniform float sink;
+uniform float dt;
+uniform float aspect;
+uniform float time;
+uniform float unevenness;
+float hash (vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise (vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void main () {
+  float L = abs(texture(uCurl, vL).x);
+  float R = abs(texture(uCurl, vR).x);
+  float T = abs(texture(uCurl, vT).x);
+  float B = abs(texture(uCurl, vB).x);
+  float C = texture(uCurl, vUv).x;
+  vec2 grad = 0.5 * vec2(R - L, T - B);
+  vec2 n = grad / (length(grad) + 1e-4);
+  vec2 vel = texture(uVelocity, vUv).xy;
+  vel += curlStrength * C * vec2(n.y, -n.x) * dt;
+  float ink = dot(texture(uDye, 0.5 * (vUv + vB)).rgb, vec3(0.3333));
+  vec2 q = vUv * vec2(aspect, 1.0);
+  float uneven = noise(q * 46.0 + vec2(0.0, time * 0.25)) + 0.5 * noise(q * 110.0 - vec2(time * 0.2, 0.0));
+  float weight = 1.0 + unevenness * (uneven / 0.75 - 1.0);
+  vel.y -= sink * min(ink, 3.0) * weight * dt;
+  fragColor = vec4(clamp(vel, -1500.0, 1500.0), 0.0, 1.0);
+}"""
+
+    const val DIVERGENCE = HEAD + """
+uniform sampler2D uVelocity;
+uniform sampler2D uMask;
+void main () {
+  vec2 C = texture(uVelocity, vUv).xy;
+  float uL = C.x;
+  float vBot = C.y;
+  float uR = texture(uVelocity, vR).x;
+  float vTop = texture(uVelocity, vT).y;
+  if (vL.x < 0.0 || texture(uMask, vL).r > 0.5) uL = 0.0;
+  if (vR.x > 1.0 || texture(uMask, vR).r > 0.5) uR = 0.0;
+  if (vB.y < 0.0 || texture(uMask, vB).r > 0.5) vBot = 0.0;
+  if (vT.y > 1.0 || texture(uMask, vT).r > 0.5) vTop = 0.0;
+  float div = uR - uL + vTop - vBot;
+  div *= 1.0 - step(0.5, texture(uMask, vUv).r);
+  fragColor = vec4(div, 0.0, 0.0, 1.0);
+}"""
+
+    const val SCALE = HEAD + """
+uniform sampler2D uSource;
+uniform float amount;
+void main () {
+  fragColor = amount * texture(uSource, vUv);
+}"""
+
+    /** One damped-Jacobi pass of laplacian(p) = divergence; solid neighbours mirror the centre. */
+    const val PRESSURE = HEAD + """
+uniform sampler2D uPressure;
+uniform sampler2D uDivergence;
+uniform sampler2D uMask;
+uniform float h2;
+uniform float omega;
+void main () {
+  float C = texture(uPressure, vUv).x;
+  float L = texture(uPressure, vL).x;
+  float R = texture(uPressure, vR).x;
+  float T = texture(uPressure, vT).x;
+  float B = texture(uPressure, vB).x;
+  if (texture(uMask, vL).r > 0.5) L = C;
+  if (texture(uMask, vR).r > 0.5) R = C;
+  if (texture(uMask, vT).r > 0.5) T = C;
+  if (texture(uMask, vB).r > 0.5) B = C;
+  float div = texture(uDivergence, vUv).x;
+  float jacobi = (L + R + B + T - h2 * div) * 0.25;
+  fragColor = vec4(mix(C, jacobi, omega), 0.0, 0.0, 1.0);
+}"""
+
+    const val RESIDUAL = HEAD + """
+uniform sampler2D uPressure;
+uniform sampler2D uDivergence;
+uniform sampler2D uMask;
+uniform float h2;
+void main () {
+  float C = texture(uPressure, vUv).x;
+  float L = texture(uPressure, vL).x;
+  float R = texture(uPressure, vR).x;
+  float T = texture(uPressure, vT).x;
+  float B = texture(uPressure, vB).x;
+  if (texture(uMask, vL).r > 0.5) L = C;
+  if (texture(uMask, vR).r > 0.5) R = C;
+  if (texture(uMask, vT).r > 0.5) T = C;
+  if (texture(uMask, vB).r > 0.5) B = C;
+  float r = texture(uDivergence, vUv).x - (L + R + T + B - 4.0 * C) / h2;
+  r *= 1.0 - step(0.5, texture(uMask, vUv).r);
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"""
+
+    const val ADD = HEAD + """
+uniform sampler2D uA;
+uniform sampler2D uB;
+void main () {
+  fragColor = texture(uA, vUv) + texture(uB, vUv);
+}"""
+
+    /** Subtract the pressure gradient: this is what keeps the water incompressible. */
+    const val GRADIENT = HEAD + """
+uniform sampler2D uPressure;
+uniform sampler2D uVelocity;
+uniform sampler2D uMask;
+uniform float damping;
+void main () {
+  float C = texture(uPressure, vUv).x;
+  float L = texture(uPressure, vL).x;
+  float B = texture(uPressure, vB).x;
+  vec2 vel = texture(uVelocity, vUv).xy - vec2(C - L, C - B);
+  float solid = step(0.5, texture(uMask, vUv).r);
+  if (vL.x < 0.0 || solid > 0.5 || texture(uMask, vL).r > 0.5) vel.x = 0.0;
+  if (vB.y < 0.0 || solid > 0.5 || texture(uMask, vB).r > 0.5) vel.y = 0.0;
+  fragColor = vec4(vel * damping, 0.0, 1.0);
+}"""
+
+    const val BLUR = HEAD + """
+uniform sampler2D uSource;
+uniform vec2 dir;
+void main () {
+  vec4 sum = texture(uSource, vUv) * 0.227;
+  sum += (texture(uSource, vUv + dir * 1.0) + texture(uSource, vUv - dir * 1.0)) * 0.194;
+  sum += (texture(uSource, vUv + dir * 2.0) + texture(uSource, vUv - dir * 2.0)) * 0.122;
+  sum += (texture(uSource, vUv + dir * 3.0) + texture(uSource, vUv - dir * 3.0)) * 0.054;
+  sum += (texture(uSource, vUv + dir * 4.0) + texture(uSource, vUv - dir * 4.0)) * 0.016;
+  fragColor = sum;
+}"""
+
+    /**
+     * Drawing the tank. look 0 = smoke: the dye is coloured light in a dark tank, thin
+     * wisps glow faintly and thick cores bloom toward white. look 1 = ink: the dye is
+     * absorbance on pale water, as in the browser tank. Both use the browser tank's
+     * depth shading (a soft copy gives broad form, the sharp dye the fine creases).
+     */
+    const val DISPLAY = HEAD + """
+uniform sampler2D uDye;
+uniform sampler2D uBlur;
+uniform sampler2D uMask;
+uniform vec2 dyeTexel;
+uniform vec2 blurTexel;
+uniform float density;
+uniform float shade;
+uniform float look;
+uniform vec3 bg;
+float thick (vec2 uv, sampler2D t) {
+  return 1.0 - exp(-0.9 * dot(max(texture(t, uv).rgb, 0.0), vec3(0.3333)));
+}
+void main () {
+  vec3 amount = max(texture(uDye, vUv).rgb, 0.0);
+  vec2 q = vUv - 0.5;
+  vec3 back = bg * (1.0 - 0.18 * dot(q, q));
+  float lit = 0.0;
+  float shadow = 0.0;
+  if (shade > 0.0) {
+    vec2 bx = vec2(blurTexel.x, 0.0);
+    vec2 by = vec2(0.0, blurTexel.y);
+    vec2 broad = vec2(thick(vUv + bx, uBlur) - thick(vUv - bx, uBlur),
+                      thick(vUv + by, uBlur) - thick(vUv - by, uBlur));
+    vec2 fx = vec2(dyeTexel.x * 1.5, 0.0);
+    vec2 fy = vec2(0.0, dyeTexel.y * 1.5);
+    vec2 fine = vec2(thick(vUv + fx, uDye) - thick(vUv - fx, uDye),
+                     thick(vUv + fy, uDye) - thick(vUv - fy, uDye));
+    vec3 n = normalize(vec3(-(broad * 7.0 + fine * 1.6), 1.0));
+    vec3 light = normalize(vec3(-0.45, 0.55, 0.70));
+    float facing = dot(n, light) - light.z;
+    float core = thick(vUv, uBlur);
+    amount *= clamp(1.0 - shade * 1.2 * facing, 0.5, 2.0) * (1.0 + 0.15 * shade * core);
+    lit = shade * max(facing, 0.0);
+    shadow = shade * max(-facing, 0.0);
+  }
+  vec3 col;
+  if (look < 0.5) {
+    // smoke: glow = 1 - exp(-density * amount) per channel; thick smoke veils what is behind
+    vec3 glow = 1.0 - exp(-density * amount);
+    float veil = exp(-0.35 * density * dot(amount, vec3(0.3333)));
+    float cover = 1.0 - veil;
+    col = back * veil + glow;
+    col *= 1.0 - min(1.2 * shadow * cover, 0.6);
+    col += glow * min(1.4 * lit, 0.8);
+    col += vec3(1.0) * smoothstep(1.2, 3.0, dot(amount, vec3(0.3333)) * density) * 0.25;
+  } else {
+    vec3 paper = back;
+    col = paper * exp(-density * amount);
+    float cover = 1.0 - dot(col / max(paper, vec3(0.01)), vec3(0.3333));
+    col *= 1.0 - min(1.4 * shadow * cover, 0.7);
+    col += (paper - col) * min(1.1 * lit * cover, 0.6);
+  }
+  float m = smoothstep(0.35, 0.65, texture(uMask, vUv).r);
+  col = mix(col, back, m);
+  // dither away banding in the dark gradients
+  float dth = (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+  fragColor = vec4(clamp(col + dth, 0.0, 1.0), 1.0);
+}"""
+}

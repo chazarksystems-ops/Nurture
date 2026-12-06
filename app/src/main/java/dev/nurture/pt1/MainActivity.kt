@@ -10,6 +10,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -21,6 +22,8 @@ import dev.nurture.pt1.body.Voice
 import dev.nurture.pt1.life.Creature
 import dev.nurture.pt1.life.Things
 import dev.nurture.pt1.ui.TerrariumView
+import dev.nurture.pt1.ui.ink.InkInput
+import dev.nurture.pt1.ui.ink.InkView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,12 +41,16 @@ import java.util.Locale
  * In the terrarium: tap a sound it made to pat it, hold to poke it, tap or hold the creature
  * to touch it, tap a thing on the floor to name it.
  * Tap the status line to mute or unmute its sounds.
+ * With the ink body on, the creature's tail is smoke in a small fluid tank behind the
+ * terrarium; drag a finger through the water to stir it. The Kit turns it off or changes its look.
  * Built in code, with no XML layouts, to keep the starter small.
  */
 class MainActivity : Activity() {
     private val ui = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var creature: Creature
     private lateinit var terrarium: TerrariumView
+    private val inkInput = InkInput()
+    private var inkView: InkView? = null
     private lateinit var status: TextView
     private lateinit var sleepButton: Button
     private var heatTest: Job? = null
@@ -64,6 +71,22 @@ class MainActivity : Activity() {
             onItemTapped = { item ->
                 askText("Name it", "one word for \"${item.text.take(30)}\"") { creature.name(item.hash, it) }
             }
+        }
+        if (prefs.getBoolean("ink", Settings.INK_ON_BY_DEFAULT)) {
+            inkInput.look = prefs.getInt("inkLook", 0)
+            terrarium.ink = inkInput
+            inkView = InkView(this, inkInput).apply {
+                onUnavailable = {
+                    // this phone cannot run the tank: back to the shader tail
+                    terrarium.ink = null
+                    (parent as? android.view.ViewGroup)?.removeView(this)
+                    inkView = null
+                }
+            }
+        }
+        val stage = FrameLayout(this).apply {
+            inkView?.let { addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+            addView(terrarium, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         status = TextView(this).apply {
             setTextColor(Color.rgb(170, 185, 175)); textSize = 12f; setPadding(24, 8, 24, 8)
@@ -87,7 +110,7 @@ class MainActivity : Activity() {
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(terrarium, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             // Android 15+ draws edge to edge: keep the controls clear of the system bars.
@@ -115,8 +138,8 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onResume() { super.onResume(); creature.onOpen() }
-    override fun onPause() { creature.onClose(); super.onPause() }
+    override fun onResume() { super.onResume(); inkView?.onResume(); creature.onOpen() }
+    override fun onPause() { creature.onClose(); inkView?.onPause(); super.onPause() }
     override fun onDestroy() { ui.cancel(); voice.release(); super.onDestroy() }
 
     private fun showStatus() {
@@ -144,6 +167,14 @@ class MainActivity : Activity() {
             appendLine("thermal status ${r.thermalStatus}  headroom %.2f".format(r.thermalHeadroom))
             appendLine("log: ${creature.telemetry.file.absolutePath}")
             appendLine()
+            appendLine("INK BODY")
+            if (inkView == null) appendLine(if (prefs.getBoolean("ink", Settings.INK_ON_BY_DEFAULT)) "not available on this phone: shader tail instead" else "off: shader tail instead")
+            else {
+                appendLine("${inkInput.statStatus}, look: ${if (inkInput.look == 0) "smoke" else "ink"}")
+                appendLine("grid ${inkInput.statDetail.ifEmpty { "starting" }} · grows finer at nights ${Settings.INK_DETAIL_AT_NIGHTS.joinToString("/")}")
+                appendLine("%.0f fps, %.1f ms of work per frame".format(inkInput.statFps, inkInput.statFrameMs))
+            }
+            appendLine()
             appendLine("MIND")
             appendLine("near-zero learner ${dev.nurture.zero.Mind.VERSION}: no language model. Born knowing no words.")
             creature.learnerError?.let { appendLine("EVENT LOG PROBLEM: $it") }
@@ -169,9 +200,28 @@ class MainActivity : Activity() {
             setPadding(24, 0, 24, 0)
             addView(button(if (heatTest?.isActive == true) "Stop heat test" else "Start 1-hour heat test") { dialog.dismiss(); toggleHeatTest() }, weight())
         }
+        val inkActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(24, 0, 24, 0)
+            val on = prefs.getBoolean("ink", Settings.INK_ON_BY_DEFAULT)
+            addView(button(if (on) "Ink body: on" else "Ink body: off") {
+                prefs.edit().putBoolean("ink", !on).apply()
+                dialog.dismiss(); recreate()
+            }, weight())
+            if (inkView != null) {
+                addView(button(if (inkInput.look == 0) "Look: smoke" else "Look: ink") {
+                    inkInput.look = 1 - inkInput.look
+                    inkInput.clearRequested = true          // the two looks store the colour differently
+                    prefs.edit().putInt("inkLook", inkInput.look).apply()
+                    dialog.dismiss()
+                }, weight())
+                addView(button("Clear water") { inkInput.clearRequested = true; dialog.dismiss() }, weight())
+            }
+        }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(actions)
+            addView(inkActions)
             addView(ScrollView(this@MainActivity).apply { addView(body) })
         }
         dialog = AlertDialog.Builder(this)

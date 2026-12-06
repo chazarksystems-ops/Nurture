@@ -36,6 +36,8 @@ class GhostBody private constructor(private val shader: RuntimeShader) {
         var glow = 0.8f
         /** Overall solidity. */
         var alpha = 1f
+        /** False when the ink tank draws the tail as real smoke: the shader then draws the head only. */
+        var tail = true
     }
 
     fun draw(c: Canvas, cx: Float, cy: Float, r: Float, seconds: Float, look: Look) {
@@ -48,9 +50,10 @@ class GhostBody private constructor(private val shader: RuntimeShader) {
         shader.setFloatUniform("iWisp", look.wisp)
         shader.setFloatUniform("iGlow", look.glow)
         shader.setFloatUniform("iAlpha", look.alpha)
+        shader.setFloatUniform("iTail", if (look.tail) 1f else 0f)
         // Only the box around the creature is shaded, which keeps it cheap.
         var left = cx; var right = cx; var bottom = cy
-        for (i in 0 until 6) {
+        if (look.tail) for (i in 0 until 6) {
             left = minOf(left, look.joints[i * 2]); right = maxOf(right, look.joints[i * 2])
             bottom = maxOf(bottom, look.joints[i * 2 + 1])
         }
@@ -76,6 +79,7 @@ uniform float2 iPts[6];   // the tail's joints, from the head down, in pixels
 uniform float iWisp;
 uniform float iGlow;
 uniform float iAlpha;
+uniform float iTail;      // 0: head only (the ink tank draws the tail)
 
 float2 grad(float2 p) {
     float a = fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453) * 6.2831853;
@@ -128,19 +132,21 @@ half4 main(float2 fragCoord) {
     float dCalm = dHead;     // the same shape without the stirring, for an even glow
     float along = 0.0;
     float side = 0.0;        // signed distance across the tail, for the strands
-    for (int i = 0; i < 5; i++) {
-        float2 a = (iPts[i] - iCenter) / iR;
-        float2 b = (iPts[i + 1] - iCenter) / iR;
-        float2 pa = pw - a;
-        float2 ba = b - a;
-        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
-        float u = (float(i) + h) / 5.0;
-        float rad = 0.62 * iSquash.x * (1.0 - pow(u, 1.8)) + 0.03;
-        float ds = length(pa - ba * h) - rad;
-        if (ds < dTail) { dTail = ds; along = u; side = (ba.x * pa.y - ba.y * pa.x) / max(length(ba), 0.001); }
-        float2 ca = p - a;
-        float hc = clamp(dot(ca, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
-        dCalm = min(dCalm, length(ca - ba * hc) - 0.5 * (1.0 - (float(i) + hc) / 5.0));
+    if (iTail > 0.5) {
+        for (int i = 0; i < 5; i++) {
+            float2 a = (iPts[i] - iCenter) / iR;
+            float2 b = (iPts[i + 1] - iCenter) / iR;
+            float2 pa = pw - a;
+            float2 ba = b - a;
+            float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+            float u = (float(i) + h) / 5.0;
+            float rad = 0.62 * iSquash.x * (1.0 - pow(u, 1.8)) + 0.03;
+            float ds = length(pa - ba * h) - rad;
+            if (ds < dTail) { dTail = ds; along = u; side = (ba.x * pa.y - ba.y * pa.x) / max(length(ba), 0.001); }
+            float2 ca = p - a;
+            float hc = clamp(dot(ca, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+            dCalm = min(dCalm, length(ca - ba * hc) - 0.5 * (1.0 - (float(i) + hc) / 5.0));
+        }
     }
 
     float d = smin(dHead, dTail, 0.32);
