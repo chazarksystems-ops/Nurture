@@ -188,6 +188,8 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
             System.arraycopy(b.mouth, 0, form.mouth, 0, 4)
             form.time = simTime % 1000f
             form.wisp = (0.25f + 0.6f * b.stress).coerceIn(0f, 1f)
+            form.reach = Settings.INK_REACH * (1f + 0.6f * b.stress)
+            form.far = 1f - exp(-Settings.INK_FAR_FADE * dt)
             s.body(form)
 
             // a slow current down through the body and along the tail keeps the ink streaming

@@ -292,6 +292,8 @@ class InkSim private constructor() {
         val eyes = FloatArray(4); var eyeRx = 0f; var eyeRy = 0f
         val mouth = FloatArray(4)
         var time = 0f; var wisp = 0.3f
+        /** Loose ink fades beyond [reach] body sizes from the form, by [far] (0..1) per step. */
+        var reach = 1f; var far = 0.05f
     }
 
     /** Draw the ink toward the creature's form. */
@@ -314,6 +316,8 @@ class InkSim private constructor() {
         GLES30.glUniform4f(p.u("mouth"), f.mouth[0], f.mouth[1], f.mouth[2], f.mouth[3])
         GLES30.glUniform1f(p.u("time"), f.time)
         GLES30.glUniform1f(p.u("wisp"), f.wisp)
+        GLES30.glUniform1f(p.u("reach"), f.reach)
+        GLES30.glUniform1f(p.u("kFar"), f.far)
         draw(dye.write)
         dye.swap()
     }

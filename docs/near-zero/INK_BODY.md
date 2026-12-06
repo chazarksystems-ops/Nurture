@@ -4,7 +4,9 @@ The whole creature is made of fluid. There is no drawn head or orb: its head, ta
 and face are formed from the ink in a small 2D fluid tank behind the terrarium. Each
 step the ink is drawn a little toward the creature's form while the water keeps tearing
 at it and carrying it off, so the body is always moving ink. Its eyes and mouth are
-gaps where the ink is taken away.
+gaps where the ink is taken away. Ink that strays further than
+`INK_REACH` body sizes from the form fades quickly, so the silhouette stays a ghost's:
+close wisps and a curl where the tail meets the ground, with no plume across the tank.
 Ported pass for pass from the user's Ink-Water browser tank (stable fluids on a
 staggered grid, MacCormack advection, vorticity confinement, multigrid pressure,
 depth shading), rewritten for OpenGL ES 3.0.

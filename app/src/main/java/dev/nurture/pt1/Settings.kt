@@ -32,6 +32,10 @@ object Settings {
     const val INK_BODY = 1.0f
     /** How fast the ink is drawn back to its form, per second. Lower = looser and more torn, higher = more solid. */
     const val INK_FORM_RATE = 9f
+    /** How far loose ink may drift from its form, in body sizes, before it fades. Small = a tight ghost silhouette. */
+    const val INK_REACH = 0.9f
+    /** How fast ink beyond that reach fades, per second. */
+    const val INK_FAR_FADE = 6f
     /** Strength of the current that streams down through its body and tail (1 = default). */
     const val INK_PUSH = 1.0f
     /** How fast the smoke fades, per second, before loneliness and tiredness add to it. */

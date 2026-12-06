@@ -91,7 +91,8 @@ void main () {
      * The creature itself. Its whole form, head and tail, is a density field that the ink
      * is drawn toward a little every step: the fluid keeps tearing at it and carrying it
      * off, and this keeps filling it back in, so the body is always made of moving ink
-     * and never a hard shape. Eyes and mouth are gaps where the ink is taken away.
+     * and never a hard shape. Eyes and mouth are gaps where the ink is taken away, and ink
+     * that strays far from the form fades quickly.
      * Positions are 0..1 of the view (x is scaled by aspect here); sizes are in view heights.
      */
     const val BODY = HEAD + """
@@ -110,6 +111,8 @@ uniform vec2 eyeR;
 uniform vec4 mouth;
 uniform float time;
 uniform float wisp;      // how ragged its edge is
+uniform float reach;     // how far from its form loose ink may drift, in body sizes
+uniform float kFar;      // share of the ink removed beyond that reach this step
 float hash (vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise (vec2 p) {
   vec2 i = floor(p);
@@ -144,6 +147,9 @@ void main () {
     if (ds < dTail) { dTail = ds; along = u; }
   }
   float d = smin(dHead, dTail, 0.35 * r);
+  // loose ink is let go of the further it strays, so the silhouette stays a ghost's:
+  // close wisps and a curl where the tail meets the ground, no plume across the tank
+  float far = smoothstep(0.25 * reach * r, reach * r, d);
   float tailness = smoothstep(0.0, 0.5 * r, dHead);
   // the edge is never still or round: slow billows plus finer, faster ripples
   vec2 np = p / r;
@@ -158,6 +164,7 @@ void main () {
   vec3 base = texture(uTarget, vUv).rgb;
   vec3 result = base + max(color * amount * (1.0 - g) - base, 0.0) * k;
   result *= 1.0 - g * kGap;
+  result *= 1.0 - far * kFar;
   result *= 1.0 - step(0.5, texture(uMask, vUv).r);
   fragColor = vec4(result, 1.0);
 }"""
