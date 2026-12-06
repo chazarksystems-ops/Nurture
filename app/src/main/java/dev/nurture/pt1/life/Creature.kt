@@ -3,6 +3,7 @@ package dev.nurture.pt1.life
 import android.content.Context
 import dev.nurture.pt1.Settings
 import dev.nurture.pt1.body.Expression
+import dev.nurture.pt1.body.ExpressionLayers
 import dev.nurture.pt1.body.Senses
 import dev.nurture.pt1.memory.MemoryGraph
 import dev.nurture.pt1.memory.StubMemoryGraph
@@ -11,6 +12,7 @@ import dev.nurture.zero.Canon
 import dev.nurture.zero.HeardResult
 import dev.nurture.zero.Learner
 import dev.nurture.zero.LogCorrupt
+import dev.nurture.zero.LogRefused
 import dev.nurture.zero.Rng
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +54,8 @@ data class UiState(
     val mind: String = "waking",
     val asleep: Boolean = false,
     val brainName: String = "",
+    /** Why the creature is held still (its memory cannot be opened or saved to), or null. */
+    val trouble: String? = null,
 )
 
 /** One thing the creature notices. The text is for the transcript only: the learner never reads it. */
@@ -87,11 +91,28 @@ class Creature(private val context: Context) {
     val memory: MemoryGraph = StubMemoryGraph()
     val telemetry = TelemetryLogger(context)
     val senses = Senses(context)
-    /** Set when the event log failed its check at start. The broken file is kept beside the new one. */
+    /**
+     * Set when the event log could not be opened as this creature's own: it
+     * failed its check, went missing, lost its end, or is another creature's.
+     * While it is set the creature is held still and [learner] is an empty
+     * stand-in that saves nothing. Nothing is deleted and no new creature is
+     * started unless the user asks for one ([startOver]).
+     */
     var learnerError: String? = null
         private set
+    /** A note for the science kit about the last recovery, if there was one. */
+    var learnerNote: String? = null
+        private set
     /** Its whole mind: small tables rebuilt from the event log. */
-    val learner: Learner = openLearner()
+    var learner: Learner = openLearner()
+        private set
+    /**
+     * Why the creature is held still, or null when all is well: its memory
+     * could not be opened, or an event could not be saved. It does nothing
+     * and learns nothing until [retryMemory] or [startOver] clears it.
+     */
+    val trouble: String? get() = learnerError ?: learner.fault?.let { "It cannot save what happens to it ($it)." }
+    private val layers = ExpressionLayers()
     private val rng = Rng(System.nanoTime())
     /** What each thing id stands for, for the science kit only. The learner never sees this. */
     private val thingNames = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -139,7 +160,7 @@ class Creature(private val context: Context) {
             publish()
             delay(1500)
             while (isActive) {
-                if (!drives.asleep && !reviewing) idleMoment()
+                if (!drives.asleep && !reviewing && trouble == null) idleMoment()
                 restBetweenBursts()
             }
         }
@@ -161,6 +182,7 @@ class Creature(private val context: Context) {
      * with some opaque features: it cannot read the name or the properties.
      */
     fun feed(name: String, props: List<String> = emptyList()) = scope.launch {
+        if (stopped()) return@launch
         tick()
         // The label carries the properties so they can be seen on the floor. Same label, same thing.
         val text = if (props.isEmpty()) name else "$name (${Things.describe(props)})"
@@ -186,6 +208,7 @@ class Creature(private val context: Context) {
      * to what the word means.
      */
     fun talk(text: String) = scope.launch {
+        if (stopped()) return@launch
         tick()
         val said = record(EntryKind.TALK_IN, text)
         drives.social -= Settings.TALK_SOCIAL_DROP
@@ -202,6 +225,7 @@ class Creature(private val context: Context) {
 
     /** A pat or a poke marks one thing it said: patted sounds come back more often, poked ones less. */
     fun react(bubble: Bubble, pat: Boolean) = scope.launch {
+        if (stopped()) return@launch
         // The bubble on screen can be a moment old, so the record decides: one sound, one mark.
         val alreadyMarked = transcript.recent(60).any { (it.kind == EntryKind.PAT || it.kind == EntryKind.POKE) && it.ref == bubble.hash }
         if (bubble.tag != null || alreadyMarked) return@launch
@@ -228,6 +252,7 @@ class Creature(private val context: Context) {
      * the response back.
      */
     private fun touch(gesture: String) = scope.launch {
+        if (stopped()) return@launch
         val now = System.currentTimeMillis()
         if (drives.asleep) { express(Expression.SQUISH); return@launch }
         tick()
@@ -258,7 +283,7 @@ class Creature(private val context: Context) {
     }
 
     private fun shaken() {
-        if (drives.asleep) return
+        if (drives.asleep || stopped()) return
         val gain = learner.sense("shake", System.currentTimeMillis())
         // A fright while it is with a thing makes it wary of the thing, and of things like it.
         attending?.let { learner.feel(refOf(it.text), (-1000 * gain).toLong(), "shake", System.currentTimeMillis()) }
@@ -274,6 +299,7 @@ class Creature(private val context: Context) {
 
     /** Double-tap on something it said. It has no idea what "why" is: it only notices the attention and tries again. */
     fun why(bubble: Bubble) = scope.launch {
+        if (stopped()) return@launch
         if (drives.asleep || reviewing) return@launch
         record(EntryKind.WHY, bubble.text, ref = bubble.hash)
         express(Expression.CURIOUS)
@@ -286,6 +312,7 @@ class Creature(private val context: Context) {
      * these and it understands the word; after a night it can say it.
      */
     fun name(itemHash: String, word: String) = scope.launch {
+        if (stopped()) return@launch
         if (drives.asleep || reviewing) return@launch
         val item = floor.firstOrNull { it.hash == itemHash } ?: return@launch
         val w = WordBook.tokens(word).firstOrNull() ?: return@launch
@@ -319,6 +346,7 @@ class Creature(private val context: Context) {
      * Then it sleeps. A full night is when understood words settle.
      */
     fun tuckIn() = scope.launch {
+        if (stopped()) return@launch
         tick()
         if (drives.asleep || reviewing) return@launch
         reviewing = true
@@ -354,6 +382,7 @@ class Creature(private val context: Context) {
     }
 
     fun wake() = scope.launch {
+        if (stopped()) return@launch
         tick()
         if (!drives.asleep) return@launch
         val hours = (System.currentTimeMillis() - drives.sleptAtMs) / 3_600_000.0
@@ -492,7 +521,7 @@ class Creature(private val context: Context) {
         val u = learner.utter(attending?.let { refOf(it.text) }, rng, System.currentTimeMillis())
         val entry = record(kind, u.forms.joinToString(" "), ref = replyTo ?: attending?.hash)
         attending?.let { saidAbout[entry.hash] = refOf(it.text); if (saidAbout.size > 200) saidAbout.clear() }
-        if (!quiet) { express(if (u.isWord) Expression.EXCITED else Expression.BLIP); publish() }
+        if (!quiet) { express(if (u.isWord) Expression.EXCITED else Expression.BLIP, voiced = true); publish() }
         return entry to u.isWord
     }
 
@@ -512,7 +541,89 @@ class Creature(private val context: Context) {
         delay(restMs)
     }
 
-    private fun express(e: Expression) { _expressions.tryEmit(e) }
+    /**
+     * The body's one door. A reflex shows at once; a reaction waits until the
+     * body is free rather than cutting off what is playing; an idle movement
+     * is dropped if the body is busy. [voiced] is for a sound it is making:
+     * that is never dropped, only delayed.
+     */
+    private fun express(e: Expression, voiced: Boolean = false) {
+        val now = System.nanoTime() / 1_000_000
+        val layer = ExpressionLayers.layerOf(e).let { if (voiced && it == ExpressionLayers.Layer.IDLE) ExpressionLayers.Layer.REACTION else it }
+        when (val d = layers.request(e, now, layer)) {
+            ExpressionLayers.Decision.Show -> _expressions.tryEmit(e)
+            is ExpressionLayers.Decision.Held -> scope.launch {
+                delay(d.waitMs + 20)
+                layers.release(System.nanoTime() / 1_000_000)?.let { _expressions.tryEmit(it) }
+            }
+            ExpressionLayers.Decision.Dropped -> {}
+        }
+    }
+
+    // ---------------------------------------------------------------- memory trouble
+
+    /** True (and the screen is told why) while the creature is held still. */
+    private fun stopped(): Boolean {
+        if (trouble == null) return false
+        publish()
+        return true
+    }
+
+    /** Opens its memory again. For a failed save this is the recovery: everything that was saved comes back. */
+    fun retryMemory() = scope.launch {
+        if (trouble == null) return@launch
+        runCatching { learner.close() }
+        learnerError = null
+        learner = openLearner()
+        if (trouble == null) learnerNote = "Its memory was opened again at ${java.util.Date()} after a problem."
+        publish()
+    }
+
+    /**
+     * The user's own decision to begin a new creature when the old one's
+     * memory cannot be opened. The old log and its anchor are set aside under
+     * new names, never deleted.
+     */
+    fun startOver() = scope.launch {
+        if (learnerError == null) return@launch
+        val stamp = System.currentTimeMillis()
+        val log = logFile()
+        val anchor = dev.nurture.zero.Anchor.fileFor(log)
+        val asideLog = File(context.filesDir, "zero-events.set-aside-$stamp.jsonl")
+        if (log.exists() && !log.renameTo(asideLog)) { publish(); return@launch }
+        if (anchor.exists() && !anchor.renameTo(File(asideLog.path + ".anchor"))) { publish(); return@launch }
+        val why = learnerError
+        learnerError = null
+        learner = openLearner()
+        if (learnerError == null) {
+            learnerNote = "A new creature was started by the user. The old memory was set aside as ${asideLog.name}. Reason: $why"
+            nights = 0
+            prefs.edit().putInt("nights", 0).apply()
+            floor.clear(); saveFloor()
+            record(EntryKind.NOTE, "A new creature was started. The old memory was set aside.")
+        }
+        publish()
+    }
+
+    /**
+     * Takes back the last word lesson of this session (a word said or a thing
+     * named by mistake). The lesson stays in the log; a new event marks it as
+     * taken back and the mind is rebuilt without it.
+     */
+    fun takeBackLastWord() = scope.launch {
+        if (stopped()) return@launch
+        val lesson = learner.lastLesson ?: return@launch
+        thinking.withLock {
+            if (learner.retract(lesson.seq, "the user took it back", System.currentTimeMillis())) {
+                record(EntryKind.NOTE, "Took back the last word lesson: ${lesson.strs("forms").joinToString(" ")}")
+                express(Expression.CURIOUS)
+            }
+        }
+        publish()
+    }
+
+    /** The words of the last lesson that can still be taken back, for the science kit. Null if there is none. */
+    fun lastLessonWords(): String? = learner.lastLesson?.strs("forms")?.joinToString(" ")
 
     // ---------------------------------------------------------------- state
 
@@ -540,7 +651,13 @@ class Creature(private val context: Context) {
             heard = heard,
             floor = floor.toList(),
             lookingAt = attending?.hash,
-            mind = mind ?: if (drives.asleep) "asleep" else telemetry.mindState,
+            mind = mind ?: when {
+                learnerError != null -> "cannot open its memory"
+                learner.fault != null -> "cannot save: not learning"
+                drives.asleep -> "asleep"
+                else -> telemetry.mindState
+            },
+            trouble = trouble,
             asleep = drives.asleep,
             brainName = "near-zero learner",
         )
@@ -567,20 +684,28 @@ class Creature(private val context: Context) {
     /** The name the science kit shows for a thing id. */
     fun thingName(ref: String): String = thingNames[ref] ?: ref
 
+    private fun logFile() = File(context.filesDir, "zero-events.jsonl")
+
     /**
-     * Opens the learner's event log, checking every line. A log that fails the
-     * check is never used and never deleted: it is set aside under a new name,
-     * the reason is kept for the science kit, and a new creature starts.
+     * Opens the learner's event log, checking every line and checking that it
+     * is this creature's own. A log that fails is never used, never deleted
+     * and never replaced by a new creature on its own: the reason is kept in
+     * [learnerError], the creature is held still, and the user decides
+     * ([retryMemory] or [startOver]). Until then the learner is an empty
+     * stand-in that lives in memory and saves nothing.
      */
     private fun openLearner(): Learner {
-        val file = File(context.filesDir, "zero-events.jsonl")
         return try {
-            Learner.open(file, nowMs = System.currentTimeMillis())
+            Learner.open(logFile(), nowMs = System.currentTimeMillis())
         } catch (e: LogCorrupt) {
-            val aside = File(context.filesDir, "zero-events.corrupt-${System.currentTimeMillis()}.jsonl")
-            if (!file.renameTo(aside)) throw e
-            learnerError = "${e.message}. The file was set aside as ${aside.name} and a new creature was started."
-            Learner.open(file, nowMs = System.currentTimeMillis())
+            learnerError = "Its memory failed its check. ${e.message}."
+            Learner.open(null)
+        } catch (e: LogRefused) {
+            learnerError = e.message
+            Learner.open(null)
+        } catch (e: java.io.IOException) {
+            learnerError = "Its memory could not be read (${e.message})."
+            Learner.open(null)
         }
     }
 

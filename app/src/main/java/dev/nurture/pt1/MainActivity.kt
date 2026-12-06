@@ -54,6 +54,8 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var sleepButton: Button
     private var heatTest: Job? = null
+    /** The trouble the user has already been asked about, so the same one is not asked twice. */
+    private var askedAbout: String? = null
     private val voice = Voice()
     private val prefs by lazy { getSharedPreferences("ui", MODE_PRIVATE) }
 
@@ -127,6 +129,7 @@ class MainActivity : Activity() {
                 terrarium.render(s, creature.drives)
                 sleepButton.text = if (s.asleep) "Wake" else "Tuck in"
                 showStatus()
+                s.trouble.let { if (it == null) askedAbout = null else if (it != askedAbout) { askedAbout = it; askAboutTrouble(it) } }
             }
         }
         // The body and the voice: every reaction is a movement and a small sound.
@@ -145,8 +148,34 @@ class MainActivity : Activity() {
     private fun showStatus() {
         val s = creature.ui.value
         val m = creature.learner.mind
-        status.text = if (s.mind == "bedtime") "bedtime: tap the sound to pat it, hold to poke it, or let it pass"
+        status.text = if (s.trouble != null) "${s.mind} · tap Kit for details"
+        else if (s.mind == "bedtime") "bedtime: tap the sound to pat it, hold to poke it, or let it pass"
         else "${s.mind} · understands ${m.understands} · says ${m.says} · ${if (voice.muted) "muted" else "sound on"}"
+    }
+
+    /**
+     * Its memory could not be opened, or could not be saved to. The creature
+     * is held still and the user chooses. A new creature is never started
+     * without being asked for, and nothing is deleted either way.
+     */
+    private fun askAboutTrouble(why: String) {
+        val cannotOpen = creature.learnerError != null
+        val b = AlertDialog.Builder(this)
+            .setTitle(if (cannotOpen) "It cannot open its memory" else "It cannot save")
+            .setMessage(why + "\n\n" + (if (cannotOpen)
+                "It is held still and nothing has been changed or deleted. You can try again (for example after putting the file back), or start a new creature. Starting a new one sets the old memory aside under a new name; it is not deleted."
+            else "It has stopped learning so that nothing happens to it that is not saved. Everything saved so far is safe. Free some storage if it is full, then try again."))
+            .setPositiveButton("Try again") { _, _ -> askedAbout = null; creature.retryMemory() }
+            .setNegativeButton("Leave it", null)
+        if (cannotOpen) b.setNeutralButton("Start a new creature") { _, _ ->
+            AlertDialog.Builder(this)
+                .setTitle("Start a new creature?")
+                .setMessage("The old memory will be set aside, not deleted, but this creature will begin knowing nothing.")
+                .setPositiveButton("Start new") { _, _ -> askedAbout = null; creature.startOver() }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        b.show()
     }
 
     // ------------------------------------------------------------------ science kit
@@ -177,7 +206,10 @@ class MainActivity : Activity() {
             appendLine()
             appendLine("MIND")
             appendLine("near-zero learner ${dev.nurture.zero.Mind.VERSION}: no language model. Born knowing no words.")
-            creature.learnerError?.let { appendLine("EVENT LOG PROBLEM: $it") }
+            creature.trouble?.let { appendLine("MEMORY PROBLEM, held still: $it") }
+            creature.learnerNote?.let { appendLine("note: $it") }
+            appendLine("creature ${creature.learner.creature ?: "(none)"} · log format ${dev.nurture.zero.Format.CURRENT}, ${dev.nurture.zero.Format.HASH}")
+            if (creature.learner.adopted) appendLine("note: this log predates identity anchors and was given one at start")
             if (creature.learner.tornTail) appendLine("note: a half-written last event from a crash was cut off at start")
             appendLine("${creature.learner.eventCount} events, every one checked at start · head ${creature.learner.head.take(12)}")
             appendLine("event log: ${creature.learner.logPath}")
@@ -199,6 +231,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(24, 0, 24, 0)
             addView(button(if (heatTest?.isActive == true) "Stop heat test" else "Start 1-hour heat test") { dialog.dismiss(); toggleHeatTest() }, weight())
+            // Undo for a word said or a thing named by mistake. The lesson stays in the log, marked as taken back.
+            creature.lastLessonWords()?.let { w ->
+                addView(button("Take back \"${w.take(16)}\"") { dialog.dismiss(); creature.takeBackLastWord() }, weight())
+            }
+            if (creature.trouble != null) addView(button("Memory problem") { dialog.dismiss(); askAboutTrouble(creature.trouble ?: return@button) }, weight())
         }
         val inkActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

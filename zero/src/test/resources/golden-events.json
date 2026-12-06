@@ -1,0 +1,149 @@
+{
+ "about": "Golden vectors for event hashing. Each hash was computed outside the Kotlin code. If one ever fails, the format changed: add a new format number and new vectors beside these. Never edit a published vector.",
+ "hash": "sha-256",
+ "canon": "nurture.canon.v1",
+ "vectors": [
+  {
+   "name": "format 0, the first published vector",
+   "v": 0,
+   "seq": 0,
+   "t": 1000,
+   "type": "label",
+   "data": {
+    "forms": [
+     "kiv"
+    ],
+    "present": [
+     "o1",
+     "o2"
+    ],
+    "attended": "o1",
+    "source": "talk"
+   },
+   "prev": "genesis",
+   "hash": "ffebf5cc450da8c86e95f830212cb32391ffe6095611fc501c6692d0f2f43d34"
+  },
+  {
+   "name": "format 1, same event",
+   "v": 1,
+   "seq": 0,
+   "t": 1000,
+   "type": "label",
+   "data": {
+    "forms": [
+     "kiv"
+    ],
+    "present": [
+     "o1",
+     "o2"
+    ],
+    "attended": "o1",
+    "source": "talk"
+   },
+   "prev": "genesis",
+   "hash": "4acf96e32e4403e7b92853879e927f173555ad0adfce447cf9b4101a6b39bed9"
+  },
+  {
+   "name": "empty data",
+   "v": 1,
+   "seq": 1,
+   "t": 1001,
+   "type": "sense",
+   "data": {},
+   "prev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hash": "149e5b7873232c7c0b54dc1640d337f3e0cf89408a34aa3a119f422dd1144ef4"
+  },
+  {
+   "name": "null, empty list, booleans",
+   "v": 1,
+   "seq": 2,
+   "t": 1002,
+   "type": "utter",
+   "data": {
+    "attended": null,
+    "forms": [],
+    "word": false,
+    "ok": true
+   },
+   "prev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hash": "0578a0bf550d01be89e1e287114e73c1f456a29b6ec8b5501bf9201b8e7ba0ea"
+  },
+  {
+   "name": "negative and large numbers",
+   "v": 1,
+   "seq": 3,
+   "t": 9007199254740993,
+   "type": "feel",
+   "data": {
+    "item": "thing:0a1b",
+    "outcome": -1000,
+    "big": -9223372036854775807
+   },
+   "prev": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "hash": "90140b527b5f16fe7f149d11c0bdb848b7a3d4157df0c752b47db89086783468"
+  },
+  {
+   "name": "text outside ASCII, an emoji, quotes and control characters",
+   "v": 1,
+   "seq": 4,
+   "t": 1004,
+   "type": "label",
+   "data": {
+    "forms": [
+     "caf\u00e9",
+     "\u00fcber",
+     "\u65e5\u672c",
+     "\ud83d\ude00"
+    ],
+    "note": "a \"quoted\" \\ back\nline\ttab\u0001\u001f\u007f",
+    "present": [],
+    "attended": null,
+    "source": "talk"
+   },
+   "prev": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+   "hash": "cda408fc7653f8e42c770158d29d47ad95e7da2512b0e1c6bbac8080fe966d44"
+  },
+  {
+   "name": "nested maps and key order",
+   "v": 1,
+   "seq": 5,
+   "t": 1005,
+   "type": "birth",
+   "data": {
+    "z": {
+     "b": [
+      1,
+      [
+       2,
+       {
+        "y": null,
+        "x": "k"
+       }
+      ]
+     ],
+     "a": {}
+    },
+    "B": 1,
+    "a": 2,
+    "A": 3,
+    "\u00e9": 4
+   },
+   "prev": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+   "hash": "cc63c20e787a2ed3d6771463a0bc59a2a1e4c28ad2a2e31c09c8f5af8f204ddd"
+  },
+  {
+   "name": "taking something back",
+   "v": 1,
+   "seq": 6,
+   "t": 1006,
+   "type": "retract",
+   "data": {
+    "target": 4,
+    "kind": "label",
+    "reason": "user took it back"
+   },
+   "prev": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "hash": "b5856be281607dd6116fe181f2b19bfd16165f0c7ddc149a4569db3ffd329a37"
+  }
+ ]
+}

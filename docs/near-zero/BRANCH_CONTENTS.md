@@ -10,7 +10,8 @@ planning stage. Checked on 6 Dec 2026 against every earlier copy of the work.
 | pt1 app, versions 1 to 3 (drives, senses, transcript, telemetry, terrarium) | `app/` | From `main`. Versions 1 and 2 were run on a phone |
 | Teaching work from version 3 (word book, naming, why, correction, bedtime review) | `app/.../life/WordBook.kt`, `brain/`, specs | From `main`, including two later fixes. The word book and the LLM path are in the tree but not used on this branch |
 | Ghost body (shader head, rope tail, sparks) | `app/.../ui/GhostBody.kt`, `ui/TerrariumView.kt` | From `main`, identical to the last version made. Never compiled or seen on a phone |
-| Near-zero learner (event log, word ledger, touch, babble, sleep settling) | `zero/` | 18 tests pass. Compiled and run headless only |
+| Near-zero learner (event log, word ledger, touch, babble, sleep settling) | `zero/` | 25 tests pass. Compiled and run headless only |
+| Log integrity: format numbers, creature identity and anchor, taking a lesson back, held still when it cannot save; layered body expressions | `zero/EventLog.kt`, `zero/Learner.kt`, `app/.../life/Creature.kt`, `body/ExpressionLayers.kt`, `MainActivity.kt`, `docs/near-zero/LOG_INTEGRITY.md` | Learner side tested. App side type-checked only |
 | Words can be lost again; things with properties; likes and fears | `zero/`, `app/.../life/Creature.kt`, `life/Things.kt`, `MainActivity.kt` | Learner tested. App side never compiled |
 | Ink body: the whole creature formed from fluid in a small tank (OpenGL ES 3.0, ported from the user's Ink-Water tank) | `app/.../ui/ink/`, `docs/near-zero/INK_BODY.md` | Shaders checked in WebGL2; Kotlin type-checked against the Android API. Never run on a phone |
 | Headless pilot and its receipt | `zero/.../pilot/`, `docs/near-zero/pilot-receipt.md` | Exploratory run, no thresholds frozen |

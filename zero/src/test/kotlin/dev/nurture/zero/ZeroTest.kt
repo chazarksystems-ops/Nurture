@@ -28,10 +28,151 @@ class ZeroTest {
         assertFailsWith<IllegalArgumentException> { Canon.parse("""{"x":0.5}""") }
     }
 
-    /** Golden vector: the digest below was computed outside this code (Python hashlib). */
+    /** Golden vector for format 0: the digest below was computed outside this code (Python hashlib). */
     @Test fun eventHashMatchesGoldenVector() {
-        val e = Event.make(0, 1000, "label", mapOf("forms" to listOf("kiv"), "present" to listOf("o1", "o2"), "attended" to "o1", "source" to "talk"), Event.GENESIS)
+        val e = Event.make(0, 1000, "label", mapOf("forms" to listOf("kiv"), "present" to listOf("o1", "o2"), "attended" to "o1", "source" to "talk"), Event.GENESIS, v = 0)
         assertEquals(GOLDEN, e.hash)
+    }
+
+    /** Every published vector, both formats. A failure here means the format changed: add a format, never edit a vector. */
+    @Suppress("UNCHECKED_CAST")
+    @Test fun everyGoldenVectorStillHashesTheSame() {
+        val doc = Canon.parse(javaClass.getResource("/golden-events.json")!!.readText(Charsets.UTF_8)) as Map<String, Any?>
+        assertEquals(Format.HASH, doc["hash"]); assertEquals(Format.CANON, doc["canon"])
+        val vectors = doc["vectors"] as List<Map<String, Any?>>
+        assertTrue(vectors.size >= 8)
+        for (x in vectors) {
+            val e = Event.make(x["seq"] as Long, x["t"] as Long, x["type"] as String, x["data"] as Map<String, Any?>, x["prev"] as String, (x["v"] as Long).toInt())
+            assertEquals(x["hash"], e.hash, x["name"] as String)
+            // What is written to disk reads back to the same event.
+            assertEquals(e.line(), Canon.encode(Canon.parse(e.line())))
+        }
+        assertEquals(GOLDEN, vectors[0]["hash"])
+    }
+
+    @Test fun newEventsCarryTheirFormatAndOldLogsStillOpen() {
+        val f = tmp()
+        // A log as the first builds wrote it: format 0, no "v", no creature id, no anchor.
+        val e0 = Event.make(0, 1, "birth", mapOf("learner" to "zero-0.2"), Event.GENESIS, v = 0)
+        val e1 = Event.make(1, 2, "item.drop", mapOf("item" to "o1", "props" to emptyList<String>()), e0.hash, v = 0)
+        f.writeText(e0.line() + "\n" + e1.line() + "\n")
+        assertTrue("\"v\"" !in e0.line())
+        val l = Learner.open(f)
+        assertTrue(l.adopted)
+        assertEquals("legacy-" + e0.hash.take(12), l.creature)
+        l.hear(listOf("kiv"), listOf("o1"), "o1", "talk", 3); l.close()
+        val lines = f.readLines()
+        assertTrue(lines[2].contains("\"v\":1"))
+        assertEquals(3, EventLog.verify(f))
+        // An event from a format this code does not know is refused, not guessed at.
+        f.appendText(lines[2].replace("\"v\":1", "\"v\":9").replace("\"seq\":2", "\"seq\":3") + "\n")
+        assertFailsWith<LogCorrupt> { EventLog.verify(f) }
+    }
+
+    // ---------------------------------------------------------------- identity
+
+    @Test fun aMissingLogIsRefusedNotRebornAsANewCreature() {
+        val f = tmp()
+        val a = Learner.open(f)
+        val who = a.creature
+        a.drop("o1", 1); a.close()
+        assertTrue(who != null && !a.adopted)
+        val kept = f.readText()
+        f.delete()
+        assertEquals(LogRefused.Kind.MISSING, assertFailsWith<LogRefused> { Learner.open(f) }.kind)
+        assertTrue(!f.exists(), "refusing must not create a new log")
+        // Put back, it is the same creature.
+        f.writeText(kept)
+        val b = Learner.open(f)
+        assertEquals(who, b.creature); b.close()
+    }
+
+    @Test fun aLogThatLostItsEndOrBelongsToAnotherCreatureIsRefused() {
+        val f = tmp()
+        Learner.open(f).apply { drop("o1", 1); drop("o2", 2); close() }
+        val lines = f.readLines()
+        // Rolled back to an earlier, perfectly valid state.
+        f.writeText(lines.take(2).joinToString("\n") + "\n")
+        assertEquals(LogRefused.Kind.SHORTER, assertFailsWith<LogRefused> { Learner.open(f) }.kind)
+        // Another creature's valid log of the same length, dropped in its place.
+        val g = tmp()
+        Learner.open(g).apply { drop("o1", 1); drop("o2", 2); close() }
+        f.writeText(g.readText())
+        assertEquals(LogRefused.Kind.DIFFERENT, assertFailsWith<LogRefused> { Learner.open(f) }.kind)
+        // A damaged anchor is refused too, never guessed at.
+        f.writeText(lines.joinToString("\n") + "\n")
+        Learner.open(f).close()
+        Anchor.fileFor(f).writeText("{}")
+        assertEquals(LogRefused.Kind.BAD_ANCHOR, assertFailsWith<LogRefused> { Learner.open(f) }.kind)
+    }
+
+    @Test fun aLogOneEventAheadOfItsAnchorIsCaughtUp() {
+        val f = tmp()
+        Learner.open(f).apply { drop("o1", 1); close() }
+        val before = Anchor.fileFor(f).readText()
+        Learner.open(f).apply { drop("o2", 2); close() }
+        Anchor.fileFor(f).writeText(before)   // as if it crashed between the two writes
+        val l = Learner.open(f)
+        assertEquals(3, l.eventCount); l.close()
+        assertEquals(3L, Anchor.read(Anchor.fileFor(f))!!.count)
+    }
+
+    // ---------------------------------------------------------------- taking things back
+
+    @Test fun takingALessonBackIsAnAppendedEventAndReplaysExactly() {
+        val f = tmp()
+        val a = Learner.open(f)
+        a.drop("o1", 1); a.drop("o2", 2)
+        repeat(5) { a.hear(listOf("kiv"), listOf("o1", "o2"), "o1", "talk", 10L + it) }
+        assertEquals(1, a.mind.understands)
+        val last = a.lastLesson!!
+        val linesBefore = f.readLines()
+        assertTrue(a.retract(last.seq, "said by mistake", 100))
+        assertEquals(0, a.mind.understands)
+        assertEquals(4, a.mind.words.getValue("kiv").heard)
+        assertNull(a.lastLesson)
+        // Nothing was erased: the old lines are untouched and one line was added.
+        val linesAfter = f.readLines()
+        assertEquals(linesBefore, linesAfter.dropLast(1))
+        assertTrue(linesAfter.last().contains("\"type\":\"retract\""))
+        // Not twice, and not things that are its own or its history.
+        assertTrue(!a.retract(last.seq, "again", 101))
+        assertTrue(!a.retract(0, "its birth", 102))
+        assertTrue(!a.retract(999, "nothing there", 103))
+        a.close()
+        val b = Learner.open(f)
+        assertEquals(a.digest(), b.digest()); assertEquals(1, b.retractedCount)
+        b.close()
+        // The mind is exactly what it would have been had the lesson never happened.
+        val c = Learner.open(null)
+        c.drop("o1", 1); c.drop("o2", 2)
+        repeat(4) { c.hear(listOf("kiv"), listOf("o1", "o2"), "o1", "talk", 10L + it) }
+        assertEquals(c.digest(), a.digest())
+    }
+
+    // ---------------------------------------------------------------- when saving fails
+
+    @Test fun whenAnEventCannotBeSavedItStopsLearningAndSaysSo() {
+        val f = tmp()
+        val a = Learner.open(f)
+        a.drop("o1", 1)
+        repeat(2) { a.hear(listOf("kiv"), listOf("o1"), "o1", "talk", 10L + it) }
+        val digest = a.digest(); val count = a.eventCount
+        assertNull(a.fault)
+        a.failWritesForTest()
+        a.hear(listOf("kiv"), listOf("o1"), "o1", "talk", 20)
+        assertTrue(a.fault != null)
+        // Nothing unsaved got into the mind, and it stays that way.
+        repeat(5) { a.hear(listOf("kiv"), listOf("o1"), "o1", "talk", 21L + it) }
+        assertEquals(emptyList(), a.night(30))
+        assertEquals(digest, a.digest()); assertEquals(count, a.eventCount)
+        a.close()
+        // Opening it again is the recovery: everything that was saved is there.
+        val b = Learner.open(f)
+        assertNull(b.fault)
+        assertEquals(digest, b.digest()); assertEquals(count, b.eventCount)
+        b.hear(listOf("kiv"), listOf("o1"), "o1", "talk", 40); b.close()
+        assertEquals(count + 1, EventLog.verify(f))
     }
 
     @Test fun replayRebuildsTheSameMind() {

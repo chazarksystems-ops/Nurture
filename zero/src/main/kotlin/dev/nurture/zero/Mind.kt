@@ -95,6 +95,9 @@ class Mind(val params: Params = Params()) {
     var events = 0L
         private set
 
+    /** An event that was taken back: counted, and otherwise passed over. */
+    fun skip() { events++ }
+
     fun apply(e: Event) {
         events++
         if (e.type == "night") nights = (e.num("night") ?: (nights + 1L)).toInt()
@@ -303,7 +306,7 @@ class Mind(val params: Params = Params()) {
 
     companion object {
         /** Bump when [apply] changes meaning, so old logs are not replayed under new rules unnoticed. */
-        const val VERSION = "zero-0.2"
+        const val VERSION = "zero-0.3"
 
         /**
          * The sounds it can make from birth: a motor prior, like a baby's babble.

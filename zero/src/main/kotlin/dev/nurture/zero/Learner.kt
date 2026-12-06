@@ -15,13 +15,63 @@ data class Utterance(val forms: List<String>, val isWord: Boolean)
  * The learner as the rest of the app sees it: every call writes one event to
  * the log first and only then lets the mind change. Nothing else touches the mind.
  */
-class Learner private constructor(private val log: EventLog, val mind: Mind) {
+class Learner private constructor(private val log: EventLog, mind: Mind) {
+    /** Its whole learned state. Replaced by a fresh replay when something is taken back. */
+    var mind: Mind = mind
+        private set
+    /** Events that were taken back. They stay in the log; replay passes over them. */
+    private val retracted = java.util.TreeSet<Long>()
+    /** The last word lesson of this session that has not been taken back. */
+    var lastLesson: Event? = null
+        private set
+    /**
+     * Why it stopped learning, or null while all is well. Set when an event
+     * could not be saved. From then on nothing is written and the mind does
+     * not change: it never acts on something that is not in the log. Only
+     * opening the creature again clears it.
+     */
+    val fault: String? get() = log.fault
 
-    private fun emit(t: Long, type: String, data: Map<String, Any?>): Event {
-        val e = log.append(t, type, data)
+    /** Writes the event, then lets the mind change. Returns null (and changes nothing) if it could not be saved. */
+    private fun emit(t: Long, type: String, data: Map<String, Any?>): Event? {
+        if (log.fault != null) return null
+        val e = try { log.append(t, type, data) } catch (x: LogFault) { return null }
         mind.apply(e)
+        if (type == "label") lastLesson = e
         return e
     }
+
+    /**
+     * Takes back one earlier lesson (a heard word, a pat or poke, a touch, a
+     * feeling), as if it had never happened. Nothing is erased: a "retract"
+     * event is added that names the old event, and the mind is rebuilt from
+     * the log without it. Returns false if [seq] is not something that can be
+     * taken back, or was taken back already.
+     */
+    @Synchronized fun retract(seq: Long, reason: String, t: Long): Boolean {
+        if (seq in retracted) return false
+        var target: Event? = null
+        log.forEach { if (it.seq == seq) target = it }
+        val old = target ?: return false
+        if (old.type !in RETRACTABLE) return false
+        emit(t, "retract", mapOf("target" to seq, "kind" to old.type, "reason" to reason)) ?: return false
+        retracted += seq
+        if (lastLesson?.seq == seq) lastLesson = null
+        rebuild()
+        return true
+    }
+
+    /** Replays the whole log into a fresh mind, passing over what was taken back. */
+    private fun rebuild() {
+        val fresh = Mind(mind.params)
+        log.forEach { if (it.seq in retracted) fresh.skip() else fresh.apply(it) }
+        mind = fresh
+    }
+
+    val retractedCount: Int get() = retracted.size
+
+    /** Tests only: the next write fails the way a full or failing disk would. */
+    internal fun failWritesForTest() { log.failWrites = true }
 
     /**
      * A new thing appeared in its world. [item] is an opaque id and [props] are
@@ -104,10 +154,14 @@ class Learner private constructor(private val log: EventLog, val mind: Mind) {
     /** A full night's sleep: understood words settle and can be said from now on. Returns tonight's words. */
     @Synchronized fun night(t: Long): List<String> {
         val promoted = mind.readyToSettle()
-        emit(t, "night", mapOf("night" to mind.nights + 1L, "promoted" to promoted))
+        emit(t, "night", mapOf("night" to mind.nights + 1L, "promoted" to promoted)) ?: return emptyList()
         return promoted
     }
 
+    /** Which creature this is: an id fixed at birth. */
+    val creature: String? get() = log.creature
+    /** True when its log predates anchors and was given one at this start. */
+    val adopted: Boolean get() = log.adopted
     val head: String get() = log.head
     val eventCount: Long get() = log.nextSeq
     val tornTail: Boolean get() = log.tornTail
@@ -115,7 +169,7 @@ class Learner private constructor(private val log: EventLog, val mind: Mind) {
     @Synchronized fun digest(): String = mind.digest()
     /** A plain-text picture of what it has learned, for the science kit. [name] and [feature] turn a thing id and a feature key into something readable. */
     @Synchronized fun report(nowMs: Long, name: (String) -> String = { it }, feature: (String) -> String = { it }): String = buildString {
-        appendLine("understands ${mind.understands} · says ${mind.says} · heard ${mind.words.size} · nights ${mind.nights}")
+        appendLine("understands ${mind.understands} · says ${mind.says} · heard ${mind.words.size} · nights ${mind.nights}" + (if (retracted.isEmpty()) "" else " · taken back ${retracted.size}"))
         for (w in mind.words.values.sortedWith(compareByDescending<Word> { it.state }.thenByDescending { it.strength })) {
             val about = w.referent?.let { " -> ${name(it)}" }.orEmpty()
             val lost = if (w.lost > 0) ", lost ${w.lost}x" else ""
@@ -134,14 +188,28 @@ class Learner private constructor(private val log: EventLog, val mind: Mind) {
 
     companion object {
         const val SAY_WORD_CHANCE = 0.8
+        /** What can be taken back: things done to it from outside. Its birth, its nights and its own sounds cannot. */
+        val RETRACTABLE = setOf("label", "marker", "touch", "feel")
 
-        /** Opens the creature at [file] (replaying and verifying its whole life), or one in memory when null. */
+        /**
+         * Opens the creature at [file] (replaying and verifying its whole life), or one in memory when null.
+         * Throws [LogCorrupt] or [LogRefused] rather than start a new creature over an old one.
+         */
         fun open(file: File?, params: Params = Params(), nowMs: Long = 0L): Learner {
             val mind = Mind(params)
-            val log = if (file == null) EventLog.memory() else EventLog.open(file) { mind.apply(it) }
+            val taken = ArrayList<Long>()
+            val log = if (file == null) EventLog.memory() else EventLog.open(file) {
+                mind.apply(it)
+                if (it.type == "retract") it.num("target")?.let { seq -> taken += seq }
+            }
             val learner = Learner(log, mind)
+            if (taken.isNotEmpty()) { learner.retracted += taken; learner.rebuild() }
             if (log.nextSeq == 0L) learner.emit(nowMs, "birth", mapOf(
+                // Its identity. Random, so it is made here and written down, never recomputed.
+                "creature" to java.util.UUID.randomUUID().toString(),
                 "learner" to Mind.VERSION,
+                "hash" to Format.HASH,
+                "canon" to Format.CANON,
                 "params" to params.toString(),
                 "babble" to Mind.BABBLE,
                 // Declared priors: everything it is given rather than learns.

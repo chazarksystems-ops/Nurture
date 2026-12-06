@@ -34,8 +34,10 @@ the event log's state.
 
 - **Event log** (`EventLog.kt`): every interaction is appended to a
   hash-chained file before the mind is allowed to change. The whole chain is
-  checked each time the app starts. A log that fails the check is set aside
-  and reported, never silently used or deleted.
+  checked each time the app starts. A log that fails the check, has gone
+  missing, has lost its end, or belongs to another creature is never used,
+  never deleted, and never replaced by a new creature on its own: the creature
+  is held still and the user chooses. See [LOG_INTEGRITY.md](LOG_INTEGRITY.md).
 - **Mind** (`Mind.kt`): a few small tables (word to thing strengths, touch
   profile, habituation, action values, likes and fears per feature). It changes only by applying events, so
   replaying the log rebuilds exactly the same mind.
@@ -65,12 +67,14 @@ Both were open questions. They are easy to change.
 - **When learning happens:** both speeds. Understanding changes at once;
   being able to *say* a word waits for a full night.
 - **Hashing:** SHA-256 over canonical JSON (sorted keys, whole numbers only).
+  Every line carries its format number, so a different hash later is a new
+  format beside the old lines, not a rewrite.
 
 ## Run it without a phone
 
 ```
 cd zero
-../gradlew test     # 18 tests: log integrity, replay, learning rules, controls
+../gradlew test     # 25 tests: log integrity, identity, taking back, save faults, replay, learning rules, controls
 ../gradlew pilot    # headless pilot, prints the receipt
 ```
 
