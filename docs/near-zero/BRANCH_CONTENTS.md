@@ -14,6 +14,7 @@ planning stage. Checked on 6 Dec 2026 against every earlier copy of the work.
 | Log integrity: format numbers, creature identity and anchor, taking a lesson back, held still when it cannot save; layered body expressions | `zero/EventLog.kt`, `zero/Learner.kt`, `app/.../life/Creature.kt`, `body/ExpressionLayers.kt`, `MainActivity.kt`, `docs/near-zero/LOG_INTEGRITY.md` | Learner side tested. App side type-checked only |
 | Words can be lost again; things with properties; likes and fears | `zero/`, `app/.../life/Creature.kt`, `life/Things.kt`, `MainActivity.kt` | Learner tested. App side never compiled |
 | Ink body: the whole creature formed from fluid in a small tank (OpenGL ES 3.0, ported from the user's Ink-Water tank) | `app/.../ui/ink/`, `docs/near-zero/INK_BODY.md` | Shaders checked in WebGL2; Kotlin type-checked against the Android API. Never run on a phone |
+| Asset toolchain: tank assets built from text cards, checked, and previewed in the real tank shader | `tools/asset/`, `assets/tank/shapes.json` | Runs in the cloud (shader, SVG and Blender generators). The app cannot load the assets yet |
 | Headless pilot and its receipt | `zero/.../pilot/`, `docs/near-zero/pilot-receipt.md` | Exploratory run, no thresholds frozen |
 | Design overview, GDD, pt1 design spec, interaction and teaching spec | `docs/design/`, `docs/specs/` | From `main` |
 | License (PolyForm Noncommercial 1.0.0) | `LICENSE` | From `main` |

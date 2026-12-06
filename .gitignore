@@ -30,3 +30,7 @@ Thumbs.db
 .env
 *.pem
 google-services.json
+
+# Asset previews are for looking at, not for the repository
+assets/tank/*/preview/
+__pycache__/

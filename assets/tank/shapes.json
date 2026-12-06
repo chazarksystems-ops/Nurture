@@ -1,0 +1,4 @@
+{
+  "note": "The shapes a thing can have, in order. The list only grows at its end: the creature remembers a shape by its place here.",
+  "shapes": ["round", "spiky", "flat"]
+}
