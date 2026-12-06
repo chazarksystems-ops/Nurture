@@ -87,6 +87,81 @@ void main () {
   fragColor = vec4(result, 1.0);
 }"""
 
+    /**
+     * The creature itself. Its whole form, head and tail, is a density field that the ink
+     * is drawn toward a little every step: the fluid keeps tearing at it and carrying it
+     * off, and this keeps filling it back in, so the body is always made of moving ink
+     * and never a hard shape. Eyes and mouth are gaps where the ink is taken away.
+     * Positions are 0..1 of the view (x is scaled by aspect here); sizes are in view heights.
+     */
+    const val BODY = HEAD + """
+uniform sampler2D uTarget;
+uniform sampler2D uMask;
+uniform float aspect;
+uniform vec2 head;
+uniform vec3 headR;      // across, above the centre, below it
+uniform vec2 pts[6];     // tail joints, from the head down
+uniform float r;         // the creature's size
+uniform vec3 color;      // the ink it is made of
+uniform float k;         // share of the missing ink restored this step
+uniform float kGap;      // share of the ink removed from the face gaps this step
+uniform vec4 eyes;
+uniform vec2 eyeR;
+uniform vec4 mouth;
+uniform float time;
+uniform float wisp;      // how ragged its edge is
+float hash (vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise (vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float smin (float a, float b, float s) {
+  float h = clamp(0.5 + 0.5 * (b - a) / s, 0.0, 1.0);
+  return mix(b, a, h) - s * h * (1.0 - h);
+}
+float gap (vec2 p, vec2 c, vec2 rad) {
+  if (rad.x <= 0.0 || rad.y <= 0.0) return 0.0;
+  return 1.0 - smoothstep(0.75, 1.15, length((p - c) / rad));
+}
+void main () {
+  vec2 p = vec2(vUv.x * aspect, vUv.y);
+  vec2 q = p - vec2(head.x * aspect, head.y);
+  vec2 qs = vec2(q.x / headR.x, q.y / (q.y > 0.0 ? headR.y : headR.z));
+  float dHead = (length(qs) - 1.0) * min(headR.x, headR.z);
+  float dTail = 1e3;
+  float along = 0.0;
+  for (int i = 0; i < 5; i++) {
+    vec2 a = vec2(pts[i].x * aspect, pts[i].y);
+    vec2 b = vec2(pts[i + 1].x * aspect, pts[i + 1].y);
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+    float u = (float(i) + h) / 5.0;
+    float ds = length(pa - ba * h) - r * (0.52 * (1.0 - pow(u, 1.5)) + 0.04);
+    if (ds < dTail) { dTail = ds; along = u; }
+  }
+  float d = smin(dHead, dTail, 0.35 * r);
+  float tailness = smoothstep(0.0, 0.5 * r, dHead);
+  // the edge is never still or round: slow billows plus finer, faster ripples
+  vec2 np = p / r;
+  float n = (noise(np * 1.6 + vec2(0.0, time * 0.5)) - 0.5)
+          + 0.5 * (noise(np * 3.9 + vec2(time * 0.35, time * 0.8)) - 0.5);
+  d += n * r * (0.16 + 0.22 * wisp + tailness * along * 0.5);
+  float dens = 1.0 - smoothstep(-0.32 * r, 0.06 * r, d);
+  float core = 1.0 - smoothstep(-0.85 * r, -0.2 * r, d);
+  float amount = dens * (0.7 + 0.7 * core) * mix(1.0, 1.0 - 0.8 * along, tailness);
+  float g = max(max(gap(p, vec2(eyes.x * aspect, eyes.y), eyeR), gap(p, vec2(eyes.z * aspect, eyes.w), eyeR)),
+                gap(p, vec2(mouth.x * aspect, mouth.y), mouth.zw));
+  vec3 base = texture(uTarget, vUv).rgb;
+  vec3 result = base + max(color * amount * (1.0 - g) - base, 0.0) * k;
+  result *= 1.0 - g * kGap;
+  result *= 1.0 - step(0.5, texture(uMask, vUv).r);
+  fragColor = vec4(result, 1.0);
+}"""
+
     /** Semi-Lagrangian advection of ink (one leg of MacCormack, or the plain step). */
     const val ADVECT = HEAD + """
 uniform sampler2D uSource;

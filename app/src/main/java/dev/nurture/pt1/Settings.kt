@@ -20,7 +20,7 @@ object Settings {
     const val ZERO_FEELING_SHOWS = 0.3
     // The learning rates and thresholds themselves live in the :zero module (Params).
 
-    // --- Ink body: the creature as smoke in a small fluid tank (OpenGL ES 3.0) ---
+    // --- Ink body: the whole creature is formed from the fluid in a small tank (OpenGL ES 3.0) ---
     // Ported from the user's Ink-Water tank. Every number here is a starting guess to tune by eye.
     /** On by default; the Kit can turn it off. Falls back to the shader tail if the phone cannot run it. */
     const val INK_ON_BY_DEFAULT = true
@@ -28,9 +28,11 @@ object Settings {
     val INK_DETAIL_AT_NIGHTS = intArrayOf(0, 3, 7, 14)
     const val INK_FPS_AWAKE = 60
     const val INK_FPS_ASLEEP = 30
-    /** How much smoke it pours (1 = default). */
-    const val INK_POUR = 1.0f
-    /** How hard the smoke is pushed out along its tail (1 = default). */
+    /** How dense the ink of its body is (1 = default). */
+    const val INK_BODY = 1.0f
+    /** How fast the ink is drawn back to its form, per second. Lower = looser and more torn, higher = more solid. */
+    const val INK_FORM_RATE = 9f
+    /** Strength of the current that streams down through its body and tail (1 = default). */
     const val INK_PUSH = 1.0f
     /** How fast the smoke fades, per second, before loneliness and tiredness add to it. */
     const val INK_FADE = 0.6f

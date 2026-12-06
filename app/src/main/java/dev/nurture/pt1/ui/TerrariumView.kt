@@ -38,8 +38,9 @@ import kotlin.math.sin
  * older phones get the plain blob. The full ghost is a separate PC build.
  *
  * With the ink tank on ([ink] set), an [dev.nurture.pt1.ui.ink.InkView] sits behind this
- * view: this view then draws no background, the shader draws only the head, and the
- * tail is real smoke poured into the tank. Dragging a finger through the water stirs it.
+ * view: this view then draws no background and no body at all. The whole creature, head,
+ * tail and face, is formed from the fluid in the tank (its eyes are gaps in the ink).
+ * Dragging a finger through the water stirs it, and the creature with it.
  */
 class TerrariumView(context: Context) : View(context) {
     var onPat: ((Bubble) -> Unit)? = null
@@ -330,10 +331,8 @@ class TerrariumView(context: Context) : View(context) {
         val reach = 1f + curiosity * 0.18f     // curious: stretches upward
         val inkOn = ink != null
         if (inkOn || ghostOn) swingTail(cx, cy + r * 0.45f * sy, tail * r / 5f, r, t, (0.25f + stress * 0.6f).coerceIn(0f, 1f), floorTop, asleep)
-        ink?.let { publish(it, cx, cy, r, now, energy, curiosity, lonely, stress, asleep, w) }
-        if (ghostOn && Build.VERSION.SDK_INT >= 33) {
+        if (ghostOn && !inkOn && Build.VERSION.SDK_INT >= 33) {
             val lk = look!!
-            lk.tail = !inkOn
             lk.color = bodyPaint.color
             lk.sx = sx; lk.sy = sy; lk.reach = reach
             lk.wisp = (0.25f + stress * 0.6f + (if (thinking) 0.15f else 0f)).coerceIn(0f, 1f)
@@ -345,7 +344,7 @@ class TerrariumView(context: Context) : View(context) {
 
         c.save()
         c.rotate(tilt, cx, cy + r * sy)
-        if (!ghostOn) {
+        if (!ghostOn && !inkOn) {
             path.reset()
             val n = 48
             for (i in 0..n) {
@@ -364,9 +363,17 @@ class TerrariumView(context: Context) : View(context) {
         val ex = r * 0.3f * sx
         val eyeY = cy - r * 0.22f * sy + lookY * r * 0.12f
         val eyeX = cx + lookX * r * 0.14f
-        val er = r * (if (ghostOn) 0.13f else 0.1f)
-        val tall = if (ghostOn) 1.45f else 1f      // the ghost has big, tall, dark eyes
-        if (asleep || blink || eyeH < 0.25f) {
+        val er = r * (if (inkOn) 0.16f else if (ghostOn) 0.13f else 0.1f)
+        val tall = if (ghostOn || inkOn) 1.45f else 1f      // the ghost has big, tall, dark eyes
+        val shut = asleep || blink || eyeH < 0.25f
+        if (inkOn) {
+            // the tank forms the body and leaves gaps for the face; nothing is drawn here
+            val mouthW = when (mouth) { 1, 3 -> r * 0.13f; 2 -> r * 0.09f * (0.5f + env); else -> 0f }
+            val mouthH = when (mouth) { 1, 3 -> r * 0.035f; 2 -> r * 0.11f * env; else -> 0f }
+            publish(ink!!, cx, cy, r, now, energy, curiosity, lonely, stress, asleep, w,
+                sx, sy * reach, sy, eyeX - ex, eyeX + ex, eyeY, er * eyeW, if (shut) er * 0.14f else er * eyeH * tall,
+                eyeX, cy + r * 0.22f * sy, mouthW, mouthH)
+        } else if (shut) {
             eyePaint.strokeWidth = 6f
             c.drawLine(eyeX - ex - er, eyeY, eyeX - ex + er, eyeY, eyePaint)
             c.drawLine(eyeX + ex - er, eyeY, eyeX + ex + er, eyeY, eyePaint)
@@ -380,7 +387,7 @@ class TerrariumView(context: Context) : View(context) {
         }
         // a mouth, only while a movement calls for one
         val my = cy + r * 0.18f * sy
-        when (mouth) {
+        if (!inkOn) when (mouth) {
             1 -> c.drawArc(eyeX - r * 0.14f, my - r * 0.12f, eyeX + r * 0.14f, my + r * 0.1f, 20f, 140f, false, mouthPaint)
             2 -> c.drawOval(eyeX - r * 0.08f * (0.5f + env), my - r * 0.1f * env, eyeX + r * 0.08f * (0.5f + env), my + r * 0.1f * env, eyePaint)
             3 -> c.drawArc(eyeX - r * 0.12f, my, eyeX + r * 0.12f, my + r * 0.16f, 200f, 140f, false, mouthPaint)
@@ -407,7 +414,9 @@ class TerrariumView(context: Context) : View(context) {
 
     /** Hand the tank this frame's creature: where it is, how it moves, its colour and mood. */
     private fun publish(ink: InkInput, cx: Float, cy: Float, r: Float, now: Long,
-                        energy: Float, curiosity: Float, lonely: Float, stress: Float, asleep: Boolean, w: Float) {
+                        energy: Float, curiosity: Float, lonely: Float, stress: Float, asleep: Boolean, w: Float,
+                        sx: Float, syUp: Float, syDown: Float, eyeLx: Float, eyeRx: Float, eyeY: Float, eyeW: Float, eyeH: Float,
+                        mouthX: Float, mouthY: Float, mouthW: Float, mouthH: Float) {
         val h = height.toFloat()
         if (h <= 0f) return
         var vx = 0f; var vy = 0f
@@ -424,6 +433,9 @@ class TerrariumView(context: Context) : View(context) {
             cx / w, 1f - cy / h, r / h, vx, vy, joints,
             Color.red(c) / 255f, Color.green(c) / 255f, Color.blue(c) / 255f,
             energy, curiosity, lonely, stress, asleep, nights,
+            r * 0.8f * sx / h, r * 0.8f * syUp / h, r * 0.8f * syDown / h,
+            floatArrayOf(eyeLx / w, 1f - eyeY / h, eyeRx / w, 1f - eyeY / h), eyeW / h, eyeH / h,
+            floatArrayOf(mouthX / w, 1f - mouthY / h, mouthW / h, mouthH / h),
         )
     }
 

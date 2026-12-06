@@ -9,6 +9,7 @@ import android.os.SystemClock
 import dev.nurture.pt1.Settings
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
@@ -17,7 +18,7 @@ import kotlin.math.sin
 
 /**
  * The tank behind the terrarium: an OpenGL ES 3.0 surface that runs [InkSim] and
- * pours the creature's smoke into it. The terrarium view draws on top of it with a
+ * forms the whole creature out of the fluid in it. The terrarium view draws on top of it with a
  * see-through background.
  *
  * Renders at most 60 frames a second awake and 30 asleep, with fixed simulation steps
@@ -42,6 +43,7 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
         private var viewW = 1
         private var viewH = 1
         private val prm = InkSim.Params()
+        private val form = InkSim.Form()
         private val events = ArrayList<InkInput.Splat>()
         private var lastNs = 0L
         private var backlog = 0f
@@ -152,8 +154,8 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
 
         /**
          * One step of the creature living in the water: its drives set how the water
-         * behaves, it stirs the water as it moves, and smoke pours from under its head
-         * along its tail. All the numbers are starting guesses (Settings) to tune by eye.
+         * behaves, it stirs the water as it moves, and the ink is drawn toward its form,
+         * so the whole creature is made of the fluid. All the numbers are starting guesses (Settings) to tune by eye.
          */
         private fun pour(s: InkSim, b: InkInput.Body, dt: Float) {
             val grow = min(1f, b.nights / 14f)
@@ -173,8 +175,22 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
                 s.splat(b.x, b.y, b.vx * s.simW * stir, b.vy * s.simH * stir, 0f, 0f, 0f, (b.r * 0.9f) * (b.r * 0.9f), pushWidth = 1f)
             }
 
-            // smoke from under the head, carried down the tail
-            val rate = (if (b.asleep) 1.2f else 2.5f + 5f * b.energy) * Settings.INK_POUR
+            // the creature itself: the ink is drawn toward its form, gaps left for the face
+            val (r, g, bl) = dyeFor(0.35f + 0.65f * b.red, 0.35f + 0.65f * b.green, 0.35f + 0.65f * b.blue,
+                Settings.INK_BODY * (if (b.asleep) 0.6f else 0.65f + 0.35f * b.energy) * (1f - 0.3f * b.lonely))
+            form.x = b.x; form.y = b.y; form.r = b.r
+            form.headRx = b.headRx; form.headUp = b.headUp; form.headDown = b.headDown
+            System.arraycopy(b.joints, 0, form.joints, 0, 12)
+            form.red = r; form.green = g; form.blue = bl
+            form.fill = 1f - exp(-Settings.INK_FORM_RATE * dt)
+            form.gap = 1f - exp(-60f * dt)
+            System.arraycopy(b.eyes, 0, form.eyes, 0, 4); form.eyeRx = b.eyeRx; form.eyeRy = b.eyeRy
+            System.arraycopy(b.mouth, 0, form.mouth, 0, 4)
+            form.time = simTime % 1000f
+            form.wisp = (0.25f + 0.6f * b.stress).coerceIn(0f, 1f)
+            s.body(form)
+
+            // a slow current down through the body and along the tail keeps the ink streaming
             val j = b.joints
             val aspect = s.aspect
             for (k in 0 until 3) {
@@ -183,14 +199,11 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
                 var dx = (x1 - x0) * aspect; var dy = y1 - y0
                 val len = max(1e-4f, hypot(dx, dy))
                 dx /= len; dy /= len
-                // a slight sway so the stream breaks into wisps instead of a pipe
                 val sway = sin(simTime * (4.5f + k) + k * 2.1f) * (0.25f + 0.5f * b.stress)
                 val px = dx - dy * sway; val py = dy + dx * sway
-                val push = (if (b.asleep) 2f else 2.5f + 5f * b.energy) * Settings.INK_PUSH * s.simScale * min(1f, dt * 30f) * (1f - 0.3f * k)
-                val share = when (k) { 0 -> 0.6f; 1 -> 0.28f; else -> 0.12f }
-                val (r, g, bl) = dyeFor(0.35f + 0.65f * b.red, 0.35f + 0.65f * b.green, 0.35f + 0.65f * b.blue, rate * share * dt)
+                val push = (if (b.asleep) 1f else 1.5f + 3f * b.energy) * Settings.INK_PUSH * s.simScale * min(1f, dt * 30f) * (1f - 0.3f * k)
                 val rad = b.r * (0.28f + 0.1f * k)
-                s.splat(x0, y0, px * push, py * push, r, g, bl, rad * rad)
+                s.splat(x0, y0, px * push, py * push, 0f, 0f, 0f, rad * rad)
             }
         }
     }

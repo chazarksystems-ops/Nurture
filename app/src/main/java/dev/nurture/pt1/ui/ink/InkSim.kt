@@ -55,6 +55,7 @@ class InkSim private constructor() {
     var stepCount = 0L; private set
 
     private lateinit var pSplat: Prog
+    private lateinit var pBody: Prog
     private lateinit var pAdvect: Prog
     private lateinit var pAdvectVel: Prog
     private lateinit var pMac: Prog
@@ -87,6 +88,7 @@ class InkSim private constructor() {
             return Prog(id)
         }
         pSplat = prog(InkShaders.SPLAT)
+        pBody = prog(InkShaders.BODY)
         pAdvect = prog(InkShaders.ADVECT)
         pAdvectVel = prog(InkShaders.ADVECT_VELOCITY)
         pMac = prog(InkShaders.MACCORMACK)
@@ -277,6 +279,43 @@ class InkSim private constructor() {
         if (!ready) return
         if (velX != 0f || velY != 0f) splatInto(velocity, x, y, velX, velY, 0f, radius * pushWidth, 1500f)
         if (r != 0f || g != 0f || b != 0f) splatInto(dye, x, y, r, g, b, radius, 8f)
+    }
+
+    /** The creature's form for one step; see [InkShaders.BODY]. */
+    class Form {
+        var x = 0.5f; var y = 0.5f; var r = 0.1f
+        var headRx = 0.08f; var headUp = 0.08f; var headDown = 0.08f
+        val joints = FloatArray(12)
+        var red = 1f; var green = 1f; var blue = 1f
+        /** Share of the missing ink restored, and share removed from the face gaps, this step (0..1). */
+        var fill = 0.1f; var gap = 0.3f
+        val eyes = FloatArray(4); var eyeRx = 0f; var eyeRy = 0f
+        val mouth = FloatArray(4)
+        var time = 0f; var wisp = 0.3f
+    }
+
+    /** Draw the ink toward the creature's form. */
+    fun body(f: Form) {
+        if (!ready) return
+        val p = pBody
+        use(p, dye.read.w, dye.read.h)
+        bind(p, "uTarget", 0, dye.read.tex)
+        bind(p, "uMask", 1, maskTex)
+        GLES30.glUniform1f(p.u("aspect"), aspect)
+        GLES30.glUniform2f(p.u("head"), f.x, f.y)
+        GLES30.glUniform3f(p.u("headR"), f.headRx, f.headUp, f.headDown)
+        GLES30.glUniform2fv(p.u("pts[0]"), 6, f.joints, 0)
+        GLES30.glUniform1f(p.u("r"), f.r)
+        GLES30.glUniform3f(p.u("color"), f.red, f.green, f.blue)
+        GLES30.glUniform1f(p.u("k"), f.fill)
+        GLES30.glUniform1f(p.u("kGap"), f.gap)
+        GLES30.glUniform4f(p.u("eyes"), f.eyes[0], f.eyes[1], f.eyes[2], f.eyes[3])
+        GLES30.glUniform2f(p.u("eyeR"), f.eyeRx, f.eyeRy)
+        GLES30.glUniform4f(p.u("mouth"), f.mouth[0], f.mouth[1], f.mouth[2], f.mouth[3])
+        GLES30.glUniform1f(p.u("time"), f.time)
+        GLES30.glUniform1f(p.u("wisp"), f.wisp)
+        draw(dye.write)
+        dye.swap()
     }
 
     fun clearAll() {

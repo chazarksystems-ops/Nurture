@@ -19,6 +19,12 @@ class InkInput {
         val asleep: Boolean,
         /** Full nights slept: the tank's detail and liveliness grow with it. */
         val nights: Int,
+        /** Head radii in view heights: across, above the centre, below it. */
+        val headRx: Float, val headUp: Float, val headDown: Float,
+        /** Two eye centres (x, y, x, y) and their radii in view heights. The eyes are gaps in the ink. */
+        val eyes: FloatArray, val eyeRx: Float, val eyeRy: Float,
+        /** A mouth gap: x, y, half-width, half-height (zero size = none). */
+        val mouth: FloatArray,
     )
 
     class Splat(val x: Float, val y: Float, val vx: Float, val vy: Float, val r: Float, val g: Float, val b: Float, val radius: Float)
