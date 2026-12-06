@@ -2,7 +2,6 @@ package dev.nurture.pt1
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
@@ -16,7 +15,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.nurture.pt1.body.Voice
-import dev.nurture.pt1.brain.NativeLlama
 import dev.nurture.pt1.life.Creature
 import dev.nurture.pt1.ui.TerrariumView
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +31,8 @@ import java.util.Locale
 /**
  * The one screen: the terrarium, a status line, and the controls
  * (drop in, talk, tuck in) plus a door to the science kit.
- * In the terrarium: tap a thought to pat it, hold to poke it, tap the creature to touch it.
+ * In the terrarium: tap a sound it made to pat it, hold to poke it, tap or hold the creature
+ * to touch it, tap a thing on the floor to name it.
  * Tap the status line to mute or unmute its sounds.
  * Built in code, with no XML layouts, to keep the starter small.
  */
@@ -56,9 +55,10 @@ class MainActivity : Activity() {
             onPat = { creature.react(it, pat = true) }
             onPoke = { creature.react(it, pat = false) }
             onTouched = { creature.touched() }
+            onHeld = { creature.held() }
             onWhy = { creature.why(it) }
             onItemTapped = { item ->
-                askText("What is it called?", "one word for \"${item.text.take(30)}\"") { creature.name(item.hash, it) }
+                askText("Name it", "one word for \"${item.text.take(30)}\"") { creature.name(item.hash, it) }
             }
         }
         status = TextView(this).apply {
@@ -76,8 +76,8 @@ class MainActivity : Activity() {
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.rgb(20, 26, 24))
-            addView(button("Drop in") { askText("Drop something in", "a word, a note, a link") { creature.feed(it) } }, weight())
-            addView(button("Talk") { askText("Talk", "say something") { creature.talk(it) } }, weight())
+            addView(button("Drop in") { askText("Drop a thing in", "anything: it cannot read it, it is just a new thing") { creature.feed(it) } }, weight())
+            addView(button("Talk") { askText("Talk", "a word or two, while it looks at a thing") { creature.talk(it) } }, weight())
             addView(sleepButton, weight())
             addView(button("Kit") { showKit() }, weight())
         }
@@ -117,8 +117,9 @@ class MainActivity : Activity() {
 
     private fun showStatus() {
         val s = creature.ui.value
-        status.text = if (s.mind == "bedtime") "bedtime: tap the thought to pat it, hold to poke it, or let it pass"
-        else "${s.mind} · ${s.brainName} · ${if (voice.muted) "muted" else "sound on"}"
+        val m = creature.learner.mind
+        status.text = if (s.mind == "bedtime") "bedtime: tap the sound to pat it, hold to poke it, or let it pass"
+        else "${s.mind} · understands ${m.understands} · says ${m.says} · ${if (voice.muted) "muted" else "sound on"}"
     }
 
     // ------------------------------------------------------------------ science kit
@@ -131,32 +132,23 @@ class MainActivity : Activity() {
             appendLine("DRIVES")
             appendLine("energy %.0f  curiosity %.0f  social %.0f  stress %.0f".format(d.energy, d.curiosity, d.social, d.stress))
             appendLine(if (d.asleep) "asleep" else "awake")
-            appendLine("age ${creature.nights} nights · up to ${creature.wordLimit} words at a time")
+            appendLine("age ${creature.nights} nights")
             appendLine("senses: light ${creature.senses.lightWord() ?: "unknown"} (%.0f lux)".format(creature.senses.lux))
             appendLine()
             appendLine("PHONE")
             appendLine("battery ${r.batteryPct}%  ${r.batteryTempC} °C  ${r.currentMa} mA  ${if (r.charging) "charging" else "on battery"}")
             appendLine("thermal status ${r.thermalStatus}  headroom %.2f".format(r.thermalHeadroom))
-            appendLine("last burst ${creature.telemetry.lastBurstTokens} tokens at %.1f tok/s".format(creature.telemetry.lastBurstTokPerSec))
             appendLine("log: ${creature.telemetry.file.absolutePath}")
             appendLine()
             appendLine("MIND")
-            appendLine(creature.brain.name)
-            appendLine("native llama.cpp: ${if (NativeLlama.available) "yes" else "no (stub mind)"}")
-            appendLine("models folder: ${creature.modelsDir.absolutePath}")
+            appendLine("near-zero learner ${dev.nurture.zero.Mind.VERSION}: no language model. Born knowing no words.")
+            creature.learnerError?.let { appendLine("EVENT LOG PROBLEM: $it") }
+            if (creature.learner.tornTail) appendLine("note: a half-written last event from a crash was cut off at start")
+            appendLine("${creature.learner.eventCount} events, every one checked at start · head ${creature.learner.head.take(12)}")
+            appendLine("event log: ${creature.learner.logPath}")
             appendLine()
-            appendLine("WORD BOOK")
-            val kept = creature.wordBook.kept()
-            appendLine("born with ${dev.nurture.pt1.life.WordBook.STARTER.size} words and ${dev.nurture.pt1.life.WordBook.SOUNDS.size} sounds")
-            appendLine(if (kept.isEmpty()) "kept: none yet" else "kept: " + kept.joinToString(", ") { "${it.first} (night ${it.second})" })
-            val trying = creature.wordBook.trying()
-            appendLine(if (trying.isEmpty()) "trying: nothing heard yet" else "trying: " + trying.joinToString(", "))
-            appendLine("heard and waiting: ${creature.wordBook.candidateCount()}")
-            appendLine()
-            appendLine("BELIEFS")
-            val beliefs = creature.memory.beliefs()
-            if (beliefs.isEmpty()) appendLine("(memory graph not built yet: build step 3)")
-            beliefs.forEach { appendLine("• ${it.claim}") }
+            appendLine("WHAT IT HAS LEARNED")
+            append(creature.learner.report(System.currentTimeMillis()) { creature.thingName(it) })
             appendLine()
             appendLine("TRANSCRIPT (newest last)")
             creature.transcript.recent(60).forEach { e ->
@@ -170,7 +162,6 @@ class MainActivity : Activity() {
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(24, 0, 24, 0)
-            addView(button("Load model…") { dialog.dismiss(); pickModel() }, weight())
             addView(button(if (heatTest?.isActive == true) "Stop heat test" else "Start 1-hour heat test") { dialog.dismiss(); toggleHeatTest() }, weight())
         }
         val content = LinearLayout(this).apply {
@@ -200,27 +191,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------------ model file
-
-    private fun pickModel() {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
-        @Suppress("DEPRECATION")
-        startActivityForResult(i, PICK_MODEL)
-    }
-
-    @Deprecated("Activity result API kept simple for the starter")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        val uri = data?.data
-        if (requestCode != PICK_MODEL || resultCode != RESULT_OK || uri == null) return
-        val name = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: Settings.MODEL_FILE_NAME
-        status.text = "copying model… (a 1-2 GB file takes a minute)"
-        ui.launch {
-            val msg = creature.installModel({ contentResolver.openInputStream(uri) }, name)
-            AlertDialog.Builder(this@MainActivity).setMessage(msg).setPositiveButton("OK", null).show()
-        }
-    }
-
     // ------------------------------------------------------------------ helpers
 
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
@@ -238,6 +208,4 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null)
             .show()
     }
-
-    companion object { private const val PICK_MODEL = 41 }
 }

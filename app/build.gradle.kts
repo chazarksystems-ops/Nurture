@@ -11,11 +11,12 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "dev.nurture.pt1"
+        // Its own id, so this arm installs beside the LLM app from main instead of replacing it.
+        applicationId = "dev.nurture.pt1.zero"
         minSdk = 31          // Android 12: thermal headroom API
         targetSdk = 36
         versionCode = 3
-        versionName = "pt1-teach-v3"
+        versionName = "pt1-zero-0.1"
 
         if (useLlama) {
             ndk { abiFilters += listOf("arm64-v8a") }   // the S26 Ultra; emulators fall back to the stub mind
@@ -67,5 +68,6 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":zero"))
     implementation(libs.kotlinx.coroutines.android)
 }

@@ -4,15 +4,14 @@ import android.content.Context
 import dev.nurture.pt1.Settings
 import dev.nurture.pt1.body.Expression
 import dev.nurture.pt1.body.Senses
-import dev.nurture.pt1.brain.Brain
-import dev.nurture.pt1.brain.ChatMsg
-import dev.nurture.pt1.brain.CreatureSpeech
-import dev.nurture.pt1.brain.LlamaBrain
-import dev.nurture.pt1.brain.StubBrain
 import dev.nurture.pt1.memory.MemoryGraph
 import dev.nurture.pt1.memory.StubMemoryGraph
 import dev.nurture.pt1.telemetry.TelemetryLogger
-import kotlinx.coroutines.CancellationException
+import dev.nurture.zero.Canon
+import dev.nurture.zero.HeardResult
+import dev.nurture.zero.Learner
+import dev.nurture.zero.LogCorrupt
+import dev.nurture.zero.Rng
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +27,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -49,14 +47,14 @@ data class UiState(
     val lookingAt: String? = null,
     /** Bedtime review: the thought it is replaying for a pat or a poke. */
     val review: Bubble? = null,
-    /** Text still being generated. */
+    /** Unused on this branch (the LLM arm showed text as it was generated). */
     val live: String? = null,
     val mind: String = "waking",
     val asleep: Boolean = false,
     val brainName: String = "",
 )
 
-/** One thing the creature notices: the only input a thought ever gets. */
+/** One thing the creature notices. The text is for the transcript only: the learner never reads it. */
 private data class Notice(
     val text: String,
     val kind: EntryKind = EntryKind.THOUGHT,
@@ -65,15 +63,16 @@ private data class Notice(
 )
 
 /**
- * The creature: drives, senses, transcript, mind and floor, and the
- * burst-and-rest loop. It thinks only while the app is open.
+ * The creature, near-zero arm: drives, senses, transcript and floor, with the
+ * near-zero learner (the :zero module) as its whole mind. There is no language
+ * model on this branch. It is born knowing no words and nothing about the world.
  *
- * It is built to be a creature and not a chatbot:
- *  - it is told only what it can really sense (drives, light, warmth, motion,
- *    touch, and what the user gives it), one thing at a time;
- *  - its words are held to a short lowercase fragment by a grammar;
- *  - about half its idle moments have no words at all, only body and sound;
- *  - anything it has already said is dropped.
+ *  - Things dropped in reach it as opaque ids. It cannot read them.
+ *  - Words the user says reach it as bare word forms. A word comes to mean the
+ *    thing it was looking at when it heard it.
+ *  - It babbles from a fixed pool of sounds. A word it has understood can be
+ *    said only after a full night's sleep.
+ *  - Everything that happens to it is written to a verified event log first.
  */
 class Creature(private val context: Context) {
     private val prefs = context.getSharedPreferences("creature", Context.MODE_PRIVATE)
@@ -88,20 +87,18 @@ class Creature(private val context: Context) {
     val memory: MemoryGraph = StubMemoryGraph()
     val telemetry = TelemetryLogger(context)
     val senses = Senses(context)
-    /** Teaching layer 1: the words it knows. */
-    val wordBook = WordBook(File(context.filesDir, "wordbook.json"))
-    val modelsDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "models").apply { mkdirs() }
-
-    @Volatile var brain: Brain = StubBrain()
+    /** Set when the event log failed its check at start. The broken file is kept beside the new one. */
+    var learnerError: String? = null
         private set
+    /** Its whole mind: small tables rebuilt from the event log. */
+    val learner: Learner = openLearner()
+    private val rng = Rng(System.nanoTime())
+    /** What each thing id stands for, for the science kit only. The learner never sees this. */
+    private val thingNames = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** Full nights slept: the creature's age. */
     var nights: Int = prefs.getInt("nights", 0)
         private set
-
-    /** How many words it can string together at its current age. */
-    val wordLimit: Int
-        get() = (Settings.WORDS_AT_BIRTH + nights * Settings.WORDS_PER_NIGHT).coerceAtMost(Settings.WORDS_MAX)
 
     private val floor = loadFloor()
     private val _ui = MutableStateFlow(UiState())
@@ -115,17 +112,15 @@ class Creature(private val context: Context) {
     private var lastLight: String? = null
     private var lastTouchLogMs = 0L
     private var lastTouchThoughtMs = 0L
-    /** What each recent thought was about, so "why?" can point back at it. */
-    private val noticeOf = HashMap<String, String>()
-    /** Naming game: the thought that was a try at a word, and the word. */
-    private val namingTries = HashMap<String, String>()
+    /** The floor item it is looking at. It stays on it until its next idle moment, so a word can be timed to its gaze. */
+    private var attending: FloorItem? = null
     private var reviewing = false
     private var reviewAnswer: CompletableDeferred<Unit>? = null
     private var lastWantTryMs = 0L
 
     // ---------------------------------------------------------------- lifecycle
 
-    /** Called when the screen comes up: load the model if there is one, then live in bursts. */
+    /** Called when the screen comes up. */
     fun onOpen() {
         telemetry.start(scope)
         senses.onShake = { scope.launch { shaken() } }
@@ -133,8 +128,8 @@ class Creature(private val context: Context) {
         if (loop?.isActive == true) return
         telemetry.mindState = if (drives.asleep) "asleep" else "resting"
         loop = scope.launch {
-            if (brain is StubBrain) loadModelIfPresent()
             tick()
+            floor.forEach { thingNames[refOf(it.text)] = it.text }
             if (drives.hibernating) {
                 drives.hibernating = false
                 record(EntryKind.WAKE, "Came out of hibernation.")
@@ -159,7 +154,7 @@ class Creature(private val context: Context) {
 
     // ---------------------------------------------------------------- care
 
-    /** Feeding is reading: drop a note, word or link into the terrarium. */
+    /** Drop a thing into the terrarium. To the creature it is a new opaque thing: it cannot read it. */
     fun feed(text: String) = scope.launch {
         tick()
         val isNew = floor.none { it.text.equals(text, ignoreCase = true) } &&
@@ -168,7 +163,8 @@ class Creature(private val context: Context) {
         if (isNew) drives.curiosity += Settings.FEED_NEW_CURIOSITY
         drives.clamp()
         val e = record(EntryKind.ITEM, text)
-        wordBook.hear(text)
+        learner.drop(refOf(text), System.currentTimeMillis())
+        thingNames[refOf(text)] = text
         floor.add(FloorItem(e.hash, text))
         saveFloor()
         if (!drives.asleep) express(Expression.PERK)
@@ -177,39 +173,33 @@ class Creature(private val context: Context) {
     }
 
     /**
-     * Talk box. The body reacts at once; the words come when the mind is free.
-     * Starting with "no" just after it spoke is a correction: the two are saved
-     * as a pair and it tries again.
+     * Talk box. The creature hears bare word forms. If it is looking at a
+     * thing, the words bind to that thing; if not, they spread thinly over
+     * everything on the floor. A word it already understands makes it turn
+     * to what the word means.
      */
     fun talk(text: String) = scope.launch {
         tick()
-        val now = System.currentTimeMillis()
-        val lastSaid = transcript.recent(40).lastOrNull { it.kind in SPOKEN }
-        val correcting = lastSaid != null && now - lastSaid.timeMs < 120_000 &&
-            Regex("^(no|nope|wrong)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text.trim())
-        val said = if (correcting) record(EntryKind.CORRECTION, text, ref = lastSaid!!.hash) else record(EntryKind.TALK_IN, text)
-        wordBook.hear(text)
+        val said = record(EntryKind.TALK_IN, text)
         drives.social -= Settings.TALK_SOCIAL_DROP
         drives.clamp()
         publish()
         if (drives.asleep) return@launch
-        express(if (correcting) Expression.FLINCH else Expression.PERK)
-        val notice = if (correcting) "you thought \"${lastSaid!!.text}\". the voice said no: \"${text.take(120)}\""
-        else "a voice said: \"${text.take(120)}\""
-        thinking.withLock { thought(Notice(notice, EntryKind.TALK_OUT), replyTo = said.hash) }
+        val forms = WordBook.tokens(text).distinct().take(Settings.ZERO_WORDS_PER_TALK)
+        if (forms.isEmpty()) { express(Expression.PERK); return@launch }
+        thinking.withLock {
+            val heard = learner.hear(forms, floor.map { refOf(it.text) }.distinct(), attending?.let { refOf(it.text) }, "talk", System.currentTimeMillis())
+            afterHearing(heard, said.hash)
+        }
     }
 
-    /** A pat or a poke marks one thought, never the creature as a whole. */
+    /** A pat or a poke marks one thing it said: patted sounds come back more often, poked ones less. */
     fun react(bubble: Bubble, pat: Boolean) = scope.launch {
-        // The bubble on screen can be a moment old, so the record decides: one thought, one mark.
+        // The bubble on screen can be a moment old, so the record decides: one sound, one mark.
         val alreadyMarked = transcript.recent(60).any { (it.kind == EntryKind.PAT || it.kind == EntryKind.POKE) && it.ref == bubble.hash }
         if (bubble.tag != null || alreadyMarked) return@launch
         record(if (pat) EntryKind.PAT else EntryKind.POKE, bubble.text, ref = bubble.hash)
-        // Layer 1: the candidate words in this thought gain or lose a count.
-        wordBook.mark(bubble.text, if (pat) 1 else -1)
-        namingTries.remove(bubble.hash)?.let { word ->
-            if (pat && word in WordBook.tokens(bubble.text)) wordBook.named(word)
-        }
+        learner.marker(pat, bubble.text.split(" ").filter { it.isNotBlank() }, System.currentTimeMillis())
         if (_ui.value.review?.hash == bubble.hash) reviewAnswer?.complete(Unit)
         drives.social -= 5.0
         drives.clamp()
@@ -217,71 +207,103 @@ class Creature(private val context: Context) {
         publish()
     }
 
-    /** A finger on the creature itself. It feels it; it is not a reward or a punishment. */
-    fun touched() = scope.launch {
+    /** A tap on the creature itself. */
+    fun touched() = touch("tap")
+
+    /** A long press on the creature itself. */
+    fun held() = touch("hold")
+
+    /**
+     * A finger on the creature. How it feels is innate and comes from the
+     * drives; what it learns is how each kind of touch usually feels. The same
+     * touch again and again fades (it yawns); rest or a different touch brings
+     * the response back.
+     */
+    private fun touch(gesture: String) = scope.launch {
         val now = System.currentTimeMillis()
-        express(Expression.SQUISH)
-        if (drives.asleep) return@launch
+        if (drives.asleep) { express(Expression.SQUISH); return@launch }
+        tick()
+        val felt = when {
+            drives.stress > 60 -> -500L                                  // too much when tense
+            drives.social > Settings.ZERO_TOUCH_WELCOME_ABOVE -> 1000L   // welcome when it wants company
+            else -> 300L
+        }
+        val r = learner.touch(gesture, felt, now)
+        express(when {
+            r.gain < Settings.ZERO_BORED_BELOW -> Expression.YAWN
+            r.valence < -0.2 -> Expression.FLINCH
+            r.valence > 0.5 && r.gain > 0.5 -> Expression.HAPPY
+            else -> Expression.SQUISH
+        })
         if (now - lastTouchLogMs > 10_000) {
             lastTouchLogMs = now
-            drives.social -= 3.0
+            drives.social -= 3.0 * r.gain
             drives.clamp()
-            record(EntryKind.TOUCH, "Touched.")
+            record(EntryKind.TOUCH, "Touched ($gesture).")
         }
-        if (now - lastTouchThoughtMs > 20_000 && thinking.tryLock()) {
+        if (r.gain >= 0.5 && now - lastTouchThoughtMs > 20_000 && thinking.tryLock()) {
             lastTouchThoughtMs = now
-            try { thought(Notice("something touched you")) } finally { thinking.unlock() }
+            try { speak(EntryKind.THOUGHT) } finally { thinking.unlock() }
         }
     }
 
-    private suspend fun shaken() {
+    private fun shaken() {
         if (drives.asleep) return
-        express(Expression.STARTLE)
-        drives.stress += 3.0
+        val gain = learner.sense("shake", System.currentTimeMillis())
+        // A shake it has felt many times in a row stops being startling.
+        express(if (gain < Settings.ZERO_BORED_BELOW) Expression.LOOK else Expression.STARTLE)
+        drives.stress += 3.0 * gain
         drives.clamp()
         record(EntryKind.SHAKE, "The phone was shaken.")
-        if (thinking.tryLock()) {
-            try { thought(Notice("the whole world shook")) } finally { thinking.unlock() }
+        if (gain >= 0.5 && thinking.tryLock()) {
+            try { speak(EntryKind.THOUGHT) } finally { thinking.unlock() }
         }
     }
 
-    /** "Why?": double-tap a thought and it says a little more about the same thing. */
+    /** Double-tap on something it said. It has no idea what "why" is: it only notices the attention and tries again. */
     fun why(bubble: Bubble) = scope.launch {
         if (drives.asleep || reviewing) return@launch
         record(EntryKind.WHY, bubble.text, ref = bubble.hash)
         express(Expression.CURIOUS)
-        val about = noticeOf[bubble.hash]?.let { " it was when: $it" }.orEmpty()
-        thinking.withLock {
-            thought(Notice("the voice asks why you thought \"${bubble.text}\".$about"), replyTo = bubble.hash)
-        }
+        thinking.withLock { speak(EntryKind.TALK_OUT, bubble.hash) }
     }
 
     /**
-     * The naming game: the user taps a thing on the floor and gives one word for it.
-     * The creature tries the word. If the user pats a try that has the word in it,
-     * the word is kept that night.
+     * Naming: the user taps a thing on the floor and gives one word for it. The
+     * tap draws its eyes to the thing, so the word binds to it. About five of
+     * these and it understands the word; after a night it can say it.
      */
     fun name(itemHash: String, word: String) = scope.launch {
         if (drives.asleep || reviewing) return@launch
         val item = floor.firstOrNull { it.hash == itemHash } ?: return@launch
         val w = WordBook.tokens(word).firstOrNull() ?: return@launch
-        wordBook.hear(w)
         val said = record(EntryKind.NAMING, w, ref = item.hash)
-        express(Expression.PERK)
         thinking.withLock {
-            _ui.value = _ui.value.copy(lookingAt = item.hash)
-            val attempt = thought(
-                Notice("the voice points at the thing \"${item.text.take(60)}\" and calls it \"$w\". try the word"),
-                replyTo = said.hash,
-            )
-            if (attempt != null) namingTries[attempt.hash] = w
+            lookAt(item, "pointed")
+            val heard = learner.hear(listOf(w), floor.map { refOf(it.text) }.distinct(), refOf(item.text), "naming", System.currentTimeMillis())
+            afterHearing(heard, said.hash, turn = false)
         }
+    }
+
+    /** What its body does after hearing words, then it makes a sound of its own. */
+    private fun afterHearing(heard: HeardResult, replyTo: String, turn: Boolean = true) {
+        // Comprehension shows in the body: a word it understands turns it toward the thing.
+        val target = if (turn) heard.lookAt?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } } else null
+        if (target != null) lookAt(target, "word")
+        if (heard.newlyUnderstood.isNotEmpty()) record(EntryKind.NOTE, "Understands now: ${heard.newlyUnderstood.joinToString(", ")}")
+        speak(EntryKind.TALK_OUT, replyTo, quiet = true)
+        express(when {
+            heard.newlyUnderstood.isNotEmpty() -> Expression.EXCITED
+            target != null -> Expression.HAPPY
+            else -> Expression.PERK
+        })
+        publish()
     }
 
     /**
      * Tuck in. First the bedtime review: it replays a few of the day's unmarked
-     * thoughts one at a time, and the user can pat, poke, or let each one pass.
-     * These are the day's cleanest marks. Then it sleeps.
+     * sounds one at a time, and each can be patted, poked, or left to pass.
+     * Then it sleeps. A full night is when understood words settle.
      */
     fun tuckIn() = scope.launch {
         tick()
@@ -310,11 +332,11 @@ class Creature(private val context: Context) {
             _ui.value = _ui.value.copy(review = null)
         }
         express(Expression.YAWN)
+        attending = null
         drives.asleep = true
         drives.sleptAtMs = System.currentTimeMillis()
         record(EntryKind.TUCK_IN, "Tucked in.")
         telemetry.mindState = "asleep"
-        // Build step 4 goes here: package the day and send it to the PC.
         publish()
     }
 
@@ -329,8 +351,8 @@ class Creature(private val context: Context) {
             drives.stress -= Settings.FULL_NIGHT_STRESS_DROP
             nights++
             prefs.edit().putInt("nights", nights).apply()
-            // The night's learning, layer 1: decide which heard words stay.
-            newWords = wordBook.sleep(nights)
+            // Sleep settling: words it understood can be said from this morning on.
+            newWords = learner.night(System.currentTimeMillis())
         } else {
             drives.stress += Settings.INTERRUPTED_NIGHT_STRESS
         }
@@ -338,59 +360,19 @@ class Creature(private val context: Context) {
         telemetry.mindState = "resting"
         record(EntryKind.WAKE, if (full) "Woke after a full night (night $nights)." else "Woken early (%.1f h). Groggy.".format(hours))
         express(if (full) Expression.EXCITED else Expression.YAWN)
-        if (newWords.isNotEmpty()) record(EntryKind.NOTE, "Kept words on night $nights: ${newWords.joinToString(", ")}")
-        // Build step 4/5 goes here: load the night's adapter and show the dream.
+        if (newWords.isNotEmpty()) record(EntryKind.NOTE, "Woke up able to say ${newWords.size} new word(s): ${newWords.joinToString(", ")}")
         publish()
-        if (newWords.isNotEmpty()) thinking.withLock {
-            thought(Notice("you woke up. new words stayed in you: ${newWords.take(4).joinToString(", ")}"))
-        }
-    }
-
-    // ---------------------------------------------------------------- model
-
-    /** Copy a model picked by the user into the models folder, then load it. */
-    suspend fun installModel(open: () -> java.io.InputStream?, name: String): String = withContext(Dispatchers.IO) {
-        val target = File(modelsDir, if (name.endsWith(".gguf")) name else Settings.MODEL_FILE_NAME)
-        // Copy beside the target and rename when complete: the model in use may be this very
-        // file (it is memory-mapped), and a half-copied .gguf must never be picked up at start.
-        val part = File(modelsDir, target.name + ".part")
-        try {
-            open()?.use { input -> part.outputStream().use { input.copyTo(it, 1 shl 20) } }
-                ?: return@withContext "Could not read the file."
-        } catch (e: java.io.IOException) {
-            part.delete()
-            return@withContext "Copy failed: ${e.message}"
-        }
-        if (!part.renameTo(target)) { part.delete(); return@withContext "Could not save the model." }
-        if (loadModel(target)) "Loaded ${target.name}." else "Copied, but llama.cpp could not load it."
-    }
-
-    private suspend fun loadModelIfPresent() {
-        val preferred = File(modelsDir, Settings.MODEL_FILE_NAME)
-        val file = if (preferred.exists()) preferred else modelsDir.listFiles { f -> f.name.endsWith(".gguf") }?.firstOrNull()
-        if (file != null) loadModel(file)
-        publish()
-    }
-
-    private suspend fun loadModel(file: File): Boolean = withContext(creatureThread) {
-        thinking.withLock {
-            val loaded = withContext(Dispatchers.IO) { LlamaBrain.load(file) } ?: return@withLock false
-            brain.close()
-            brain = loaded
-            record(EntryKind.NOTE, "Mind loaded: ${file.name}")
-            publish()
-            true
-        }
     }
 
     // ---------------------------------------------------------------- living
 
-    /** One idle moment: often just a movement and a sound, sometimes a thought. */
+    /** One idle moment: often just a movement and a small sound, sometimes it looks at a thing and makes a sound. */
     private suspend fun idleMoment() {
         tick()
+        attending = null
         val notice = pickNotice()
         val urgent = notice.kind == EntryKind.WANT
-        if (!urgent && Math.random() < Settings.WORDLESS_CHANCE) {
+        if (!urgent && notice.item == null && Math.random() < Settings.WORDLESS_CHANCE) {
             express(wordlessMood())
             publish()
             return
@@ -430,8 +412,10 @@ class Creature(private val context: Context) {
         val options = mutableListOf<Notice>()
         // Curiosity decides whether it bothers with the floor.
         if (floor.isNotEmpty() && Math.random() * 100 < drives.curiosity + 20) {
-            val item = floor.minByOrNull { it.looks }!!
-            options += Notice("a thing lies near: \"${item.text.take(80)}\"", item = item, weight = 4)
+            // It goes for whatever is still most novel to it; a familiar thing holds less interest.
+            val nowLook = System.currentTimeMillis()
+            val item = floor.maxByOrNull { learner.novelty(refOf(it.text), nowLook) }!!
+            options += Notice("looked at a thing: \"${item.text.take(80)}\"", item = item, weight = 4)
         }
         senses.lightWord()?.let { now ->
             if (lastLight != null && lastLight != now) options += Notice("the light changed. now it is $now", weight = 5)
@@ -453,79 +437,50 @@ class Creature(private val context: Context) {
     }
 
     /**
-     * One thought about one notice. The model sees a tiny "feel / notice" line
-     * and a few examples of creature speech, and must answer inside the grammar.
+     * One moment of attention and one sound. If the notice is a thing on the
+     * floor it turns to it (and stays on it until its next idle moment), then
+     * says its word for it if it has one, or babbles.
      * Must be called holding [thinking].
      */
-    private suspend fun thought(notice: Notice, replyTo: String? = null): Entry? {
+    private fun thought(notice: Notice, replyTo: String? = null): Entry? {
         tick()
-        if (drives.asleep) return null   // it was tucked in while this thought waited its turn
-        val words = wordLimit
-        if (notice.item != null) _ui.value = _ui.value.copy(lookingAt = notice.item.hash)
-
-        val msgs = buildList {
-            add(ChatMsg("system", systemPrompt(words)))
-            EXAMPLES.shuffled().take(4).forEach { (seen, said) ->
-                add(ChatMsg("user", seen))
-                add(ChatMsg("assistant", CreatureSpeech.clean(said, words)))
-            }
-            val knows = memory.recall(notice.text, 2).joinToString("") { " know: ${it.claim}." }
-            val trying = wordBook.trying().take(6)
-            val newWords = if (trying.isEmpty()) "" else " new words you can try: ${trying.joinToString(", ")}."
-            add(ChatMsg("user", "feel: ${drives.describe()}. notice: ${notice.text}.$knows$newWords"))
+        if (drives.asleep) return null   // it was tucked in while this moment waited its turn
+        var novelty = 0.0
+        notice.item?.let { novelty = lookAt(it, "own") }
+        val (entry, wasWord) = speak(notice.kind, replyTo, quiet = true)
+        express(when {
+            wasWord -> Expression.EXCITED               // it said a real word
+            novelty > 0.6 -> Expression.CURIOUS         // something still new to it
+            else -> Expression.BLIP
+        })
+        notice.item?.let {
+            if (it.looks >= Settings.ZERO_ITEM_LOOKS) { floor.remove(it); if (attending === it) attending = null }
+            saveFloor()
         }
-        // Strict word book: the grammar only lets through words it knows or is trying.
-        val vocabulary = if (Settings.STRICT_WORDS) wordBook.allowed() else null
-        val raw = runBurst(msgs, CreatureSpeech.tokenBudget(words), CreatureSpeech.grammar(words, vocabulary), words)
-        var text = raw?.let { CreatureSpeech.clean(it, words) }.orEmpty()
-        if (Settings.STRICT_WORDS) text = wordBook.filter(text)
-
-        val said = transcript.recent(80).filter { it.kind in SPOKEN }.map { it.text }
-        // With so few words some echo is natural: only the last few things said count as
-        // repeats, and an answer to the user is held to an even shorter memory.
-        val alreadySaid = said.takeLast(if (replyTo != null) 2 else 6)
-
-        var entry: Entry? = null
-        if (text.isBlank() || CreatureSpeech.isRepeat(text, alreadySaid)) {
-            // Nothing new to say: it just looks about instead of repeating itself.
-            express(Expression.LOOK)
-        } else {
-            entry = record(notice.kind, text, ref = replyTo ?: notice.item?.hash)
-            noticeOf[entry.hash] = notice.text
-            if (noticeOf.size > 200) noticeOf.clear()
-            express(Expression.fromThought(text))
-        }
-        notice.item?.let { it.looks++; if (it.looks >= 3) floor.remove(it); saveFloor() }
-        _ui.value = _ui.value.copy(lookingAt = null)
         publish()
         return entry
     }
 
-    private suspend fun runBurst(msgs: List<ChatMsg>, maxTokens: Int, grammar: String, words: Int): String? {
-        telemetry.mindState = "thinking"
-        publish(mind = "thinking")
-        return try {
-            val burst = brain.think(msgs, maxTokens, grammar) { partial ->
-                _ui.value = _ui.value.copy(live = CreatureSpeech.clean(partial, words))
-            }
-            telemetry.lastBurstTokens = burst.tokens
-            telemetry.lastBurstTokPerSec = burst.tokensPerSecond
-            burst.text.ifBlank { null }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            record(EntryKind.NOTE, "Thinking failed: ${e.message}")
-            null
-        } finally {
-            telemetry.mindState = if (drives.asleep) "asleep" else "resting"
-            _ui.value = _ui.value.copy(live = null)
-        }
+    /** It turns to a thing. Returns how novel the thing still was. */
+    private fun lookAt(item: FloorItem, cause: String): Double {
+        attending = item
+        item.looks++
+        thingNames[refOf(item.text)] = item.text
+        return learner.attend(refOf(item.text), cause, System.currentTimeMillis())
     }
 
-    /** Rest between bursts, longer when the phone is warm, paused when it is hot. */
+    /** It makes a sound: a word for what it is looking at if it has one, babble if not. */
+    private fun speak(kind: EntryKind, replyTo: String? = null, quiet: Boolean = false): Pair<Entry, Boolean> {
+        val u = learner.utter(attending?.let { refOf(it.text) }, rng, System.currentTimeMillis())
+        val entry = record(kind, u.forms.joinToString(" "), ref = replyTo ?: attending?.hash)
+        if (!quiet) { express(if (u.isWord) Expression.EXCITED else Expression.BLIP); publish() }
+        return entry to u.isWord
+    }
+
+    /** Rest between idle moments, longer when the phone is warm, paused when it is hot. */
     private suspend fun restBetweenBursts() {
         publish()
-        var restMs = Settings.REST_SECONDS * 1000
+        var restMs = Settings.ZERO_REST_SECONDS * 1000
         while (true) {
             val status = telemetry.thermalStatus()
             when {
@@ -537,12 +492,6 @@ class Creature(private val context: Context) {
         if (telemetry.mindState == "cooling") telemetry.mindState = if (drives.asleep) "asleep" else "resting"
         delay(restMs)
     }
-
-    private fun systemPrompt(words: Int) =
-        "You are the inner voice of a tiny newborn creature. It knows very few words and no facts. " +
-            "It can feel only what the line tells it, and nothing else. " +
-            "Answer with one broken fragment of at most $words small words, the way a small animal might think. " +
-            "Not a sentence. No greetings. Never describe anything the line did not give."
 
     private fun express(e: Expression) { _expressions.tryEmit(e) }
 
@@ -571,9 +520,10 @@ class Creature(private val context: Context) {
             bubbles = bubbles,
             heard = heard,
             floor = floor.toList(),
+            lookingAt = attending?.hash,
             mind = mind ?: if (drives.asleep) "asleep" else telemetry.mindState,
             asleep = drives.asleep,
-            brainName = brain.name,
+            brainName = "near-zero learner",
         )
     }
 
@@ -591,27 +541,34 @@ class Creature(private val context: Context) {
         prefs.edit().putString("floor", arr.toString()).apply()
     }
 
+    /** The name the science kit shows for a thing id. */
+    fun thingName(ref: String): String = thingNames[ref] ?: ref
+
+    /**
+     * Opens the learner's event log, checking every line. A log that fails the
+     * check is never used and never deleted: it is set aside under a new name,
+     * the reason is kept for the science kit, and a new creature starts.
+     */
+    private fun openLearner(): Learner {
+        val file = File(context.filesDir, "zero-events.jsonl")
+        return try {
+            Learner.open(file, nowMs = System.currentTimeMillis())
+        } catch (e: LogCorrupt) {
+            val aside = File(context.filesDir, "zero-events.corrupt-${System.currentTimeMillis()}.jsonl")
+            if (!file.renameTo(aside)) throw e
+            learnerError = "${e.message}. The file was set aside as ${aside.name} and a new creature was started."
+            Learner.open(file, nowMs = System.currentTimeMillis())
+        }
+    }
+
     private companion object {
         /**
-         * Examples of creature speech, shown to the model a few at a time in a
-         * random order. This is where its "voice" lives: edit these to change it.
+         * A thing's id as the creature gets it: opaque, and the same every time
+         * the same text is dropped in. It carries nothing readable.
          */
-        val EXAMPLES = listOf(
-            "feel: lively. notice: the light is bright." to "bright! so bright",
-            "feel: tired. notice: the light is dark." to "dark... sleepy",
-            "feel: steady, lonely. notice: nothing new. it is quiet." to "quiet... where you?",
-            "feel: lively, very curious. notice: a thing lies near: \"ocean\". new words you can try: ocean." to "ocean? what thing?",
-            "feel: steady. notice: a voice said: \"hello little one\". new words you can try: hello, one." to "oh! voice... hello?",
-            "feel: steady, tense. notice: the whole world shook." to "whoa! no no",
-            "feel: lively. notice: something touched you." to "eep! touch... nice",
-            "feel: tired, a bit bored. notice: nothing new. it is quiet." to "mm... want new",
-            "feel: steady. notice: it is hot here." to "hot... too warm",
-            "feel: steady, very curious. notice: a thing lies near: \"a red kite\". new words you can try: red, kite." to "kite? new... up?",
-            "feel: lively. notice: a voice said: \"do you like music\". new words you can try: music." to "music? like! more",
-            "feel: steady. notice: the light changed. now it is dim." to "oh... dim now",
-        )
+        fun refOf(text: String): String = "thing:" + Canon.sha256(text.trim().lowercase()).take(12)
 
-        /** The kinds of transcript entry that are the creature speaking. */
+        /** The kinds of transcript entry that are the creature making a sound. */
         val SPOKEN = setOf(EntryKind.THOUGHT, EntryKind.TALK_OUT, EntryKind.WANT)
     }
 }

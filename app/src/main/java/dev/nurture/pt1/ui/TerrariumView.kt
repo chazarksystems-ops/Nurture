@@ -40,6 +40,8 @@ class TerrariumView(context: Context) : View(context) {
     var onPat: ((Bubble) -> Unit)? = null
     var onPoke: ((Bubble) -> Unit)? = null
     var onTouched: (() -> Unit)? = null
+    /** A long press on the creature itself: a second kind of touch. */
+    var onHeld: (() -> Unit)? = null
     /** Double-tap a thought: "why?". */
     var onWhy: ((Bubble) -> Unit)? = null
     /** Tap a thing on the floor: the naming game. */
@@ -116,7 +118,12 @@ class TerrariumView(context: Context) : View(context) {
         }
 
         override fun onLongPress(e: MotionEvent) {
-            bubbleAt(e.x, e.y)?.let { onPoke?.invoke(it) }
+            val bubble = bubbleAt(e.x, e.y)
+            if (bubble != null) onPoke?.invoke(bubble)
+            else if (hypot(e.x - bodyX, e.y - bodyY) < bodyR * 1.4f) {
+                touchX = e.x; touchY = e.y; touchMs = SystemClock.uptimeMillis()
+                onHeld?.invoke()
+            }
         }
     })
 

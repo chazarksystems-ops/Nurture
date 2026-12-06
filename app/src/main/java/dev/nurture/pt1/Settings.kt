@@ -5,7 +5,20 @@ package dev.nurture.pt1
  * design spec and are starting values meant to be tuned from logged play.
  */
 object Settings {
-    // --- A creature, not a chatbot ---
+    // --- Near-zero arm (this branch): no model, it learns everything from play ---
+    /** Rest between idle moments, in seconds. Short, because a moment costs almost nothing without a model. */
+    const val ZERO_REST_SECONDS = 8L
+    /** A thing leaves the floor after it has been looked at this many times. */
+    const val ZERO_ITEM_LOOKS = 40
+    /** At most this many words of one Talk message reach it. */
+    const val ZERO_WORDS_PER_TALK = 6
+    /** A touch feels welcome when its wish for company is above this. */
+    const val ZERO_TOUCH_WELCOME_ABOVE = 30.0
+    /** Below this response strength it is bored of a repeated touch or shake (the fifth identical one in a row). */
+    const val ZERO_BORED_BELOW = 0.25
+    // The learning rates and thresholds themselves live in the :zero module (Params).
+
+    // --- A creature, not a chatbot (the LLM arm on main; mostly unused on this branch) ---
     /** Words it can string together when newborn. Enforced by a grammar, not by asking nicely. */
     const val WORDS_AT_BIRTH = 4
     /** Words gained per full night of sleep: the simplest "room to grow". 0 turns growth off. */

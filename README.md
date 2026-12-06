@@ -1,3 +1,8 @@
+> **This is the `near-zero` branch.** The creature here has no language model: it is born knowing
+> nothing and learns words, touch and babble from play. Start with
+> [docs/near-zero/README.md](docs/near-zero/README.md). Everything below describes the LLM app on
+> `main` and is only partly true on this branch (no model to load, no starter words).
+
 # Nurture pt1: Android starter (build step 1, "Alive")
 
 Version 3 (6 Dec 2026): it can now be taught. Version 2 reworked it to feel

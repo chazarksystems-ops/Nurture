@@ -18,3 +18,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "NurturePt1"
 include(":app")
+// The near-zero learner core: plain Kotlin, tested without Android.
+include(":zero")
