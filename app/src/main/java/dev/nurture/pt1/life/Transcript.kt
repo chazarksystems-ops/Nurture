@@ -5,7 +5,9 @@ import java.io.File
 import java.security.MessageDigest
 
 /** What kind of moment a transcript entry records. */
-enum class EntryKind { THOUGHT, ITEM, TALK_IN, TALK_OUT, PAT, POKE, WANT, TUCK_IN, WAKE, NOTE, TOUCH, SHAKE, WHY, CORRECTION, NAMING }
+enum class EntryKind { THOUGHT, ITEM, TALK_IN, TALK_OUT, PAT, POKE, WANT, TUCK_IN, WAKE, NOTE, TOUCH, SHAKE, WHY, CORRECTION, NAMING,
+    /** Something it did with its body instead of a word. Its ref is "sign:situation|sign". */
+    SIGN }
 
 data class Entry(
     val seq: Long,

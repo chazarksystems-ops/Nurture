@@ -64,6 +64,8 @@ private data class Notice(
     val kind: EntryKind = EntryKind.THOUGHT,
     val item: FloorItem? = null,
     val weight: Int = 1,
+    /** For a want: what its body shows, in words for the screen. */
+    val show: String? = null,
 )
 
 /**
@@ -74,8 +76,11 @@ private data class Notice(
  *  - Things dropped in reach it as opaque ids. It cannot read them.
  *  - Words the user says reach it as bare word forms. A word comes to mean the
  *    thing it was looking at when it heard it.
- *  - It babbles from a fixed pool of sounds. A word it has understood can be
- *    said only after a full night's sleep.
+ *  - It never says a nonsense word. Until it has a real word it answers with
+ *    its body: small signs (it looks at you, tilts its head, wiggles) that
+ *    rise as a line you can tap to reward or hold to discourage. What is
+ *    rewarded in a situation comes back more often in that situation.
+ *  - A word it has understood can be said only after a full night's sleep.
  *  - Everything that happens to it is written to a verified event log first.
  */
 class Creature(private val context: Context) {
@@ -231,8 +236,14 @@ class Creature(private val context: Context) {
         val alreadyMarked = transcript.recent(60).any { (it.kind == EntryKind.PAT || it.kind == EntryKind.POKE) && it.ref == bubble.hash }
         if (bubble.tag != null || alreadyMarked) return@launch
         record(if (pat) EntryKind.PAT else EntryKind.POKE, bubble.text, ref = bubble.hash)
-        // If it said this about a thing, a pat confirms the word for that thing and a poke corrects it.
-        learner.marker(pat, bubble.text.split(" ").filter { it.isNotBlank() }, System.currentTimeMillis(), about = saidAbout[bubble.hash])
+        val sign = transcript.find(bubble.hash)?.takeIf { it.kind == EntryKind.SIGN }?.ref?.removePrefix("sign:")?.split("|")
+        if (sign != null && sign.size == 2) {
+            // A sign: the reward goes to doing that in that situation, so it comes back more (or less) often there.
+            learner.act(sign[0], sign[1], if (pat) 1000 else -1000, System.currentTimeMillis())
+        } else {
+            // If it said this about a thing, a pat confirms the word for that thing and a poke corrects it.
+            learner.marker(pat, bubble.text.split(" ").filter { it.isNotBlank() }, System.currentTimeMillis(), about = saidAbout[bubble.hash])
+        }
         if (_ui.value.review?.hash == bubble.hash) reviewAnswer?.complete(Unit)
         drives.social -= 5.0
         drives.clamp()
@@ -279,7 +290,7 @@ class Creature(private val context: Context) {
         }
         if (r.gain >= 0.5 && now - lastTouchThoughtMs > 20_000 && thinking.tryLock()) {
             lastTouchThoughtMs = now
-            try { speak(EntryKind.THOUGHT) } finally { thinking.unlock() }
+            try { respond("touched")?.let { express(it, voiced = true) }; publish() } finally { thinking.unlock() }
         }
     }
 
@@ -294,7 +305,7 @@ class Creature(private val context: Context) {
         drives.clamp()
         record(EntryKind.SHAKE, "The phone was shaken.")
         if (gain >= 0.5 && thinking.tryLock()) {
-            try { speak(EntryKind.THOUGHT) } finally { thinking.unlock() }
+            try { respond("shaken")?.let { express(it, voiced = true) }; publish() } finally { thinking.unlock() }
         }
     }
 
@@ -304,7 +315,7 @@ class Creature(private val context: Context) {
         if (drives.asleep || reviewing) return@launch
         record(EntryKind.WHY, bubble.text, ref = bubble.hash)
         express(Expression.CURIOUS)
-        thinking.withLock { speak(EntryKind.TALK_OUT, bubble.hash) }
+        thinking.withLock { respond("heard", bubble.hash)?.let { express(it, voiced = true) }; publish() }
     }
 
     /**
@@ -325,18 +336,19 @@ class Creature(private val context: Context) {
         }
     }
 
-    /** What its body does after hearing words, then it makes a sound of its own. */
+    /** What its body does after hearing words. */
     private fun afterHearing(heard: HeardResult, replyTo: String, turn: Boolean = true) {
         // Comprehension shows in the body: a word it understands turns it toward the thing.
         val target = if (turn) heard.lookAt?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } } else null
         if (target != null) lookAt(target, "word")
         if (heard.newlyUnderstood.isNotEmpty()) record(EntryKind.NOTE, "Understands now: ${heard.newlyUnderstood.joinToString(", ")}")
         if (heard.lost.isNotEmpty()) record(EntryKind.NOTE, "No longer sure of: ${heard.lost.joinToString(", ")}")
-        speak(EntryKind.TALK_OUT, replyTo, quiet = true)
+        // Spoken to: it may show that it noticed (and that can be rewarded), or carry on as it was.
+        val shown = respond("heard", replyTo)
         express(when {
             heard.newlyUnderstood.isNotEmpty() -> Expression.EXCITED
             target != null -> Expression.HAPPY
-            else -> Expression.PERK
+            else -> shown ?: Expression.LOOK
         })
         publish()
     }
@@ -441,14 +453,14 @@ class Creature(private val context: Context) {
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastWant > 60 * 60_000L && nowMs - lastWantTryMs > 5 * 60_000L) {
             val want = when {
-                drives.social > Settings.SOCIAL_WANT_THRESHOLD -> "nobody has come for a long time. you want company"
-                drives.energy < 20 -> "you are very heavy and want sleep"
-                drives.curiosity < 15 -> "nothing new for a long time. you want something new"
+                drives.social > Settings.SOCIAL_WANT_THRESHOLD -> "nobody has come for a long time. it wants company" to "reached toward you"
+                drives.energy < 20 -> "it is very heavy and wants sleep" to "sagged, heavy-eyed"
+                drives.curiosity < 15 -> "nothing new for a long time. it wants something new" to "looked about, restless"
                 else -> null
             }
             if (want != null) {
                 lastWantTryMs = nowMs
-                return Notice(want, EntryKind.WANT)
+                return Notice(want.first, EntryKind.WANT, show = want.second)
             }
         }
 
@@ -483,21 +495,27 @@ class Creature(private val context: Context) {
     /**
      * One moment of attention and one sound. If the notice is a thing on the
      * floor it turns to it (and stays on it until its next idle moment), then
-     * says its word for it if it has one, or babbles.
+     * says its word for it if it has one, or shows a sign.
      * Must be called holding [thinking].
      */
-    private fun thought(notice: Notice, replyTo: String? = null): Entry? {
+    private fun thought(notice: Notice, replyTo: String? = null) {
         tick()
-        if (drives.asleep) return null   // it was tucked in while this moment waited its turn
+        if (drives.asleep) return   // it was tucked in while this moment waited its turn
         var novelty = 0.0
         var liking = 0.0
         notice.item?.let { novelty = lookAt(it, "own"); liking = learner.liking(refOf(it.text)) }
         if (liking < -Settings.ZERO_FEELING_SHOWS) { drives.stress += 2.0; drives.clamp() }
-        val (entry, wasWord) = speak(notice.kind, replyTo, quiet = true)
+        val shown: Expression?
+        if (notice.show != null) {
+            // A want is not a choice: its body shows the drive, and the line says what it did.
+            record(EntryKind.WANT, notice.show)
+            shown = if (drives.energy < 20) Expression.YAWN else if (drives.social > Settings.SOCIAL_WANT_THRESHOLD) Expression.DROOP else Expression.LOOK
+        } else shown = respond(if (notice.item != null) "thing" else "idle", replyTo)
         express(when {
-            wasWord -> Expression.EXCITED               // it said a real word
+            shown == Expression.EXCITED && lastWasWord -> Expression.EXCITED   // it said a real word
             liking < -Settings.ZERO_FEELING_SHOWS -> Expression.FLINCH   // something it has come to fear
             liking > Settings.ZERO_FEELING_SHOWS -> Expression.HAPPY     // something it has come to like
+            shown != null -> shown
             novelty > 0.6 -> Expression.CURIOUS         // something still new to it
             else -> Expression.BLIP
         })
@@ -506,7 +524,6 @@ class Creature(private val context: Context) {
             saveFloor()
         }
         publish()
-        return entry
     }
 
     /** It turns to a thing. Returns how novel the thing still was. */
@@ -517,13 +534,30 @@ class Creature(private val context: Context) {
         return learner.attend(refOf(item.text), cause, System.currentTimeMillis())
     }
 
-    /** It makes a sound: a word for what it is looking at if it has one, babble if not. */
-    private fun speak(kind: EntryKind, replyTo: String? = null, quiet: Boolean = false): Pair<Entry, Boolean> {
-        val u = learner.utter(attending?.let { refOf(it.text) }, rng, System.currentTimeMillis())
-        val entry = record(kind, u.forms.joinToString(" "), ref = replyTo ?: attending?.hash)
-        attending?.let { saidAbout[entry.hash] = refOf(it.text); if (saidAbout.size > 200) saidAbout.clear() }
-        if (!quiet) { express(if (u.isWord) Expression.EXCITED else Expression.BLIP, voiced = true); publish() }
-        return entry to u.isWord
+    private var lastWasWord = false
+
+    /**
+     * Its answer to a moment. If it is looking at a thing it has a word for, it
+     * usually says the word. Otherwise it never makes a nonsense sound: it
+     * picks one of the signs for this situation (leaning toward what was
+     * rewarded there before), or does nothing. A sign rises as a line the
+     * user can tap to reward or hold to discourage.
+     * Returns the movement to show, or null if it did nothing.
+     */
+    private fun respond(ctx: String, replyTo: String? = null): Expression? {
+        val now = System.currentTimeMillis()
+        lastWasWord = false
+        val word = learner.say(attending?.let { refOf(it.text) }, rng, now)
+        if (word != null) {
+            val entry = record(EntryKind.TALK_OUT, word, ref = replyTo ?: attending?.hash)
+            attending?.let { saidAbout[entry.hash] = refOf(it.text); if (saidAbout.size > 200) saidAbout.clear() }
+            lastWasWord = true
+            return Expression.EXCITED
+        }
+        val key = learner.sign(ctx, SIGNS_FOR.getValue(ctx), rng, now)
+        val sign = SIGNS[key] ?: return null   // "none": it carries on as it was
+        record(EntryKind.SIGN, sign.first, ref = "sign:$ctx|$key")
+        return sign.second
     }
 
     /** Rest between idle moments, longer when the phone is warm, paused when it is hot. */
@@ -640,7 +674,7 @@ class Creature(private val context: Context) {
 
     private fun publish(mind: String? = null) {
         tick()
-        val shown = setOf(EntryKind.THOUGHT, EntryKind.TALK_OUT, EntryKind.WANT)
+        val shown = SPOKEN
         val recent = transcript.recent(60)
         val tags = recent.filter { it.kind == EntryKind.PAT || it.kind == EntryKind.POKE }
             .associate { it.ref to if (it.kind == EntryKind.PAT) "pat" else "poke" }
@@ -718,6 +752,29 @@ class Creature(private val context: Context) {
         fun refOf(text: String): String = "thing:" + Canon.sha256(text.trim().lowercase()).take(12)
 
         /** The kinds of transcript entry that are the creature making a sound. */
-        val SPOKEN = setOf(EntryKind.THOUGHT, EntryKind.TALK_OUT, EntryKind.WANT)
+        val SPOKEN = setOf(EntryKind.THOUGHT, EntryKind.TALK_OUT, EntryKind.WANT, EntryKind.SIGN)
+
+        /** Everything its body can say without words: the line shown for it, and the movement. */
+        val SIGNS = mapOf(
+            "look-you" to ("looked at you" to Expression.PERK),
+            "tilt" to ("tilted its head" to Expression.CURIOUS),
+            "wiggle" to ("wiggled" to Expression.HAPPY),
+            "hop" to ("hopped" to Expression.EXCITED),
+            "peek" to ("looked around" to Expression.LOOK),
+            "sigh" to ("sighed" to Expression.DROOP),
+            "shrink" to ("shrank back" to Expression.FLINCH),
+        )
+
+        /**
+         * Which signs it can choose from in each situation. "none" is doing nothing.
+         * All start equally likely; rewards change that, one situation at a time.
+         */
+        val SIGNS_FOR = mapOf(
+            "heard" to listOf("look-you", "tilt", "peek", "none"),
+            "touched" to listOf("look-you", "wiggle", "hop", "shrink"),
+            "shaken" to listOf("look-you", "shrink", "peek", "none"),
+            "thing" to listOf("tilt", "hop", "peek", "look-you"),
+            "idle" to listOf("look-you", "wiggle", "peek", "sigh", "none"),
+        )
     }
 }

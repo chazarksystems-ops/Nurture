@@ -358,6 +358,33 @@ class ZeroTest {
         assertEquals(0.25, frozen, 0.04, "frozen")
     }
 
+    /** No babble: it is silent until it has a word that has been through a night. */
+    @Test fun itSaysNothingUntilItHasAWord() {
+        val l = Learner.open(null)
+        l.drop("o1", 10)
+        assertNull(l.say("o1", Rng(1), 20))
+        assertNull(l.say(null, Rng(1), 21))
+        repeat(8) { l.hear(listOf("kiv"), listOf("o1"), "o1", "naming", 100L + it) }
+        assertNull(l.say("o1", Rng(1), 200))          // understood, but no night yet
+        l.night(1000)
+        assertTrue(List(20) { l.say("o1", Rng(it.toLong()), 2000L + it) }.any { it == "kiv" })
+    }
+
+    /** A sign that is rewarded in a context is chosen more often there, and only there. */
+    @Test fun rewardedSignsComeBackMoreOften() {
+        val l = Learner.open(null)
+        val options = listOf("look-you", "tilt", "peek", "none")
+        val rng = Rng(7)
+        val before = List(400) { l.mind.pickAction("heard", options, rng) }.count { it == "look-you" }
+        repeat(4) { l.act("heard", "look-you", 1000, 10L + it) }
+        val after = List(400) { l.mind.pickAction("heard", options, rng) }.count { it == "look-you" }
+        val elsewhere = List(400) { l.mind.pickAction("idle", options, rng) }.count { it == "look-you" }
+        assertTrue(before in 60..140, "starts as one chance in four, was $before of 400")
+        assertTrue(after > 250, "rewarded: $after of 400")
+        assertTrue(elsewhere in 60..140, "other contexts unchanged: $elsewhere of 400")
+        assertTrue(l.sign("heard", options, rng, 99) in options)
+    }
+
     private companion object {
         const val GOLDEN = "ffebf5cc450da8c86e95f830212cb32391ffe6095611fc501c6692d0f2f43d34"
     }

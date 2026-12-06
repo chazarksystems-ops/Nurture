@@ -532,6 +532,7 @@ class TerrariumView(context: Context) : View(context) {
             val color = when {
                 b.tag == "pat" -> Color.rgb(255, 240, 200)
                 b.kind == EntryKind.WANT -> Color.rgb(255, 225, 190)
+                b.kind == EntryKind.SIGN -> Color.rgb(205, 222, 232)   // something it did, not something it said
                 else -> Color.rgb(240, 244, 250)
             }
             ceiling = drawBubble(c, w, if (b.tag == "pat") b.text + " ♪" else b.text, y, (235 * fadeIn * fadeOut).toInt(), color, b)
@@ -543,6 +544,8 @@ class TerrariumView(context: Context) : View(context) {
     private fun drawBubble(c: Canvas, w: Float, text: String, bottom: Float, alpha: Int, color: Int, bubble: Bubble?): Float {
         val a = alpha.coerceIn(0, 255)
         val maxW = (w * 0.7f).toInt()
+        // what it did is set in a slant, so it never reads as speech
+        textPaint.textSkewX = if (bubble?.kind == EntryKind.SIGN || bubble?.kind == EntryKind.WANT) -0.2f else 0f
         textPaint.alpha = a
         val layout = StaticLayout.Builder.obtain(text, 0, text.length, textPaint, maxW - 56)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL).setMaxLines(3).build()

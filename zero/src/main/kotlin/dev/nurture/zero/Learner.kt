@@ -155,6 +155,29 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
         return Utterance(forms, word != null)
     }
 
+    /**
+     * It says a word, or stays silent. It speaks only when it is attending to
+     * something it has a word for (one that has been through a night), and
+     * then usually does. There is no babble on this path: until it has a word
+     * it shows what it feels with its body ([sign]). Returns the word, or null.
+     */
+    @Synchronized fun say(attended: String?, rng: Rng, t: Long): String? {
+        val word = attended?.let { mind.nameFor(it) }?.takeIf { rng.nextDouble() < SAY_WORD_CHANCE } ?: return null
+        emit(t, "utter", mapOf("forms" to listOf(word), "attended" to attended, "word" to true))
+        return word
+    }
+
+    /**
+     * It does one of [options] with its body in [ctx] (spoken to, touched,
+     * idle...). The choice leans toward what was rewarded in that context
+     * before; reward it with [act]. Returns the chosen option.
+     */
+    @Synchronized fun sign(ctx: String, options: List<String>, rng: Rng, t: Long): String {
+        val action = mind.pickAction(ctx, options, rng)
+        emit(t, "sign", mapOf("ctx" to ctx, "action" to action))
+        return action
+    }
+
     /** A full night's sleep: understood words settle and can be said from now on. Returns tonight's words. */
     @Synchronized fun night(t: Long): List<String> {
         val promoted = mind.readyToSettle()
@@ -185,6 +208,8 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
         mind.touch.forEach { (g, s) ->
             appendLine("%s  feels %+.2f after %d, responds at %.2f now".format(g, s.valence, s.n, mind.gainAt("touch:$g", nowMs)))
         }
+        val signs = mind.actions.filter { !it.key.startsWith("babble|") && it.value.q != 0.0 }.entries.sortedByDescending { it.value.q }
+        if (signs.isNotEmpty()) appendLine("signs (context|sign, rewarded +, discouraged -): " + signs.joinToString("  ") { "%s %+.2f".format(it.key, it.value.q) })
         val liked = Mind.BABBLE.map { it to mind.q("babble", it) }.filter { it.second != 0.0 }.sortedByDescending { it.second }
         if (liked.isNotEmpty()) appendLine("babble: " + liked.joinToString("  ") { "%s %+.2f".format(it.first, it.second) })
     }

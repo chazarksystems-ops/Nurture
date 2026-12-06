@@ -38,7 +38,7 @@ import java.util.Locale
 /**
  * The one screen: the terrarium, a status line, and the controls
  * (drop in, talk, tuck in) plus a door to the science kit.
- * In the terrarium: tap a sound it made to pat it, hold to poke it, tap or hold the creature
+ * In the terrarium: tap a line about what it did (or a word it said) to reward it, hold to discourage it, tap or hold the creature
  * to touch it, tap a thing on the floor to name it.
  * Tap the status line to mute or unmute its sounds.
  * With the ink body on, the creature's tail is smoke in a small fluid tank behind the
@@ -149,7 +149,7 @@ class MainActivity : Activity() {
         val s = creature.ui.value
         val m = creature.learner
         status.text = if (s.trouble != null) "${s.mind} · tap Kit for details"
-        else if (s.mind == "bedtime") "bedtime: tap the sound to pat it, hold to poke it, or let it pass"
+        else if (s.mind == "bedtime") "bedtime: tap what it did to reward it, hold to discourage it, or let it pass"
         else "${s.mind} · understands ${m.understands()} · says ${m.says()} · ${if (voice.muted) "muted" else "sound on"}"
     }
 
