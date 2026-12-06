@@ -117,7 +117,7 @@ float hash (vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
 float noise (vec2 p) {
   vec2 i = floor(p);
   vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
+  f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);   // quintic: no faint grid lines where noise cells meet
   return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
@@ -136,6 +136,8 @@ void main () {
   float dHead = (length(qs) - 1.0) * min(headR.x, headR.z);
   float dTail = 1e3;
   float along = 0.0;
+  float alongSum = 0.0;
+  float wtSum = 0.0;
   for (int i = 0; i < 5; i++) {
     vec2 a = vec2(pts[i].x * aspect, pts[i].y);
     vec2 b = vec2(pts[i + 1].x * aspect, pts[i + 1].y);
@@ -147,12 +149,18 @@ void main () {
     // shading lit up as a line running down through the body. Rounding the bottom of
     // the V keeps the same edge and the same depth at the centre, with no crease.
     float rad = r * (0.52 * (1.0 - pow(u, 1.5)) + 0.04);
-    float soft = 0.3 * rad;
+    float soft = 0.5 * rad;
     vec2 off = pa - ba * h;
     float edge = sqrt(rad * rad + soft * soft);
     float ds = (sqrt(dot(off, off) + soft * soft) - edge) * (rad / (edge - soft));
-    if (ds < dTail) { dTail = ds; along = u; }
+    // how far down the tail this point is, blended between segments: taking it from the
+    // nearest one alone made it jump where the tail bends, which showed as short lines
+    float wt = exp(-8.0 * ds / r);
+    alongSum += wt * u; wtSum += wt;
   }
+  wtSum = max(wtSum, 1e-30);
+  along = alongSum / wtSum;
+  dTail = -(r / 8.0) * log(wtSum);   // the segments melt into one another: no crease where they meet
   float d = smin(dHead, dTail, 0.35 * r);
   // loose ink is let go of the further it strays, so the silhouette stays a ghost's:
   // close wisps and a curl where the tail meets the ground, no plume across the tank
@@ -165,6 +173,9 @@ void main () {
   d += n * r * (0.16 + 0.22 * wisp + tailness * along * 0.5);
   float dens = 1.0 - smoothstep(-0.32 * r, 0.06 * r, d);
   float core = 1.0 - smoothstep(-0.85 * r, -0.2 * r, d);
+  // the tail is too thin for its core to level off, so it peaked along the spine and the
+  // shading drew that peak as a bright line; the tail gets an even core instead
+  core = mix(core, 0.5, tailness);
   float amount = dens * (0.7 + 0.7 * core) * mix(1.0, 1.0 - 0.8 * along, tailness);
   float g = max(max(gap(p, vec2(eyes.x * aspect, eyes.y), eyeR), gap(p, vec2(eyes.z * aspect, eyes.w), eyeR)),
                 gap(p, vec2(mouth.x * aspect, mouth.y), mouth.zw));
@@ -267,7 +278,7 @@ float hash (vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453)
 float noise (vec2 p) {
   vec2 i = floor(p);
   vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
+  f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);   // quintic: no faint grid lines where noise cells meet
   return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }

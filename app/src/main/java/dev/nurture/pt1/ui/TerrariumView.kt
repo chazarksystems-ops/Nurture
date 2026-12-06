@@ -178,8 +178,9 @@ class TerrariumView(context: Context) : View(context) {
             Expression.STARTLE, Expression.FLINCH -> ring(8, 0.9f, 0f, 0.25f, 1.1f)
             Expression.HAPPY, Expression.EXCITED -> ring(6, 0.1f, 0.8f, 0.2f, 1.2f)
             Expression.SQUISH -> { ring(2, 0.7f, 0f, 0.15f, 1.0f) }
-            Expression.YAWN -> ink.push(InkInput.Splat(x, y + r * 0.9f, 0f, 0.35f, cr * 0.6f, cg * 0.6f, cb * 0.6f, r * 0.6f))
-            Expression.PERK, Expression.CURIOUS -> ink.push(InkInput.Splat(x, y + r, 0f, 0.4f, 0f, 0f, 0f, r * 0.8f))
+            Expression.YAWN -> ink.push(InkInput.Splat(x, y + r * 0.9f, 0f, 0.15f, cr * 0.6f, cg * 0.6f, cb * 0.6f, r * 0.6f))
+            // gentle and broad: a hard, narrow push squeezed the ink into thin straight streaks over the head
+            Expression.PERK, Expression.CURIOUS -> ink.push(InkInput.Splat(x, y + r, 0f, 0.15f, 0f, 0f, 0f, r * 1.2f))
             else -> {}
         }
     }
