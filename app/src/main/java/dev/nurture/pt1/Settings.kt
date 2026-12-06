@@ -51,6 +51,32 @@ object Settings {
     /** Depth shading (0 = flat). */
     const val INK_SHADE = 1.0f
 
+    // --- The tank as a place: things in the water, light, tilt. Starting guesses, tune by eye. ---
+    /** Size of a thing on the floor as a share of the creature's size: small, big, and unset. */
+    const val TANK_THING_SMALL = 0.32f
+    const val TANK_THING_BIG = 0.55f
+    const val TANK_THING_PLAIN = 0.4f
+    /** How much a soft thing slows the water passing through it, per step (0 = not at all, 1 = a wall). */
+    const val TANK_SOFT_DRAG = 0.12f
+    /** Warm water rising off a glowing thing, and how far its light reaches (in its own sizes). */
+    const val TANK_GLOW_RISE = 0.6f
+    const val TANK_GLOW_REACH = 3.5f
+    /** How fast a round thing rolls when the phone is tipped, in tank heights per second squared at full tilt. */
+    const val TANK_ROLL = 1.6f
+    /** Tilt below this (share of gravity across the screen) is ignored, so a phone held a bit crooked does nothing. */
+    const val TANK_TILT_DEADZONE = 0.07f
+    /** How hard a change of tilt sloshes the water. */
+    const val TANK_SLOSH = 0.9f
+    /** Seconds for the tank's light to follow the room, and for dusk and dawn at bedtime and waking. */
+    const val TANK_LIGHT_SECONDS = 20f
+    const val TANK_DUSK_SECONDS = 60f
+    /** Seconds before it can feel the same thing against its body again. */
+    const val TANK_CONTACT_SECONDS = 15
+    /** How a touch against a thing feels in the body, -1000..1000. Spiky pricks; soft is a comfort when tired or tense. */
+    const val TANK_PRICK = -400L
+    const val TANK_SOFT_COMFORT = 350L
+    const val TANK_SOFT_PLAIN = 150L
+
     // --- A creature, not a chatbot (the LLM arm on main; mostly unused on this branch) ---
     /** Words it can string together when newborn. Enforced by a grammar, not by asking nicely. */
     const val WORDS_AT_BIRTH = 4

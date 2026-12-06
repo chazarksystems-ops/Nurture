@@ -16,6 +16,7 @@ import android.view.MotionEvent
 import android.view.View
 import dev.nurture.pt1.Settings
 import dev.nurture.pt1.body.Expression
+import dev.nurture.pt1.body.Senses
 import dev.nurture.pt1.life.Bubble
 import dev.nurture.pt1.life.Drives
 import dev.nurture.pt1.life.EntryKind
@@ -41,6 +42,11 @@ import kotlin.math.sin
  * view: this view then draws no background and no body at all. The whole creature, head,
  * tail and face, is formed from the fluid in the tank (its eyes are gaps in the ink).
  * Dragging a finger through the water stirs it, and the creature with it.
+ *
+ * The tank is a place ([TankThings]): things dropped in stand on the floor as solid
+ * objects the water flows around, glowing ones light the water, round ones roll when
+ * the phone is tipped, and the tank's light follows the room's and dims at bedtime.
+ * When the creature's body or tail brushes a thing, [onBumped] says so.
  */
 class TerrariumView(context: Context) : View(context) {
     var onPat: ((Bubble) -> Unit)? = null
@@ -53,8 +59,26 @@ class TerrariumView(context: Context) : View(context) {
     /** Tap a thing on the floor: the naming game. */
     var onItemTapped: ((FloorItem) -> Unit)? = null
 
+    /** The creature's body or tail brushed against a thing (at most every few seconds per thing). */
+    var onBumped: ((FloorItem) -> Unit)? = null
+
     /** The ink tank behind this view, or null to draw the plain background and shader tail. */
     var ink: InkInput? = null
+    /** The phone's light and tilt, which the tank follows. */
+    var senses: Senses? = null
+
+    private val things = TankThings(context)
+    private var lastFrameMs = 0L
+    /** 0..1: how much of the room's light the tank has (it follows slowly). -1 until the first frame. */
+    private var ambient = -1f
+    /** 0 day .. 1 night: a slow dusk after bedtime and dawn after waking. */
+    private var dusk = -1f
+    /** Where its wandering is centred; it drifts toward things it likes and away from ones it fears. */
+    private var homeX = Float.NaN
+    private val contactMs = HashMap<String, Long>()
+    private val touching = HashSet<String>()
+    private var lastDownX = 0f
+    private var lastDownY = -1f
 
     private var state = UiState()
     private var drives = Drives()
@@ -146,6 +170,7 @@ class TerrariumView(context: Context) : View(context) {
         if (state.asleep && !newState.asleep) nights = creaturePrefs.getInt("nights", 0)   // it may have grown overnight
         state = newState
         drives = newDrives.copy()
+        things.sync(newState.floor)
         invalidate()
     }
 
@@ -224,20 +249,44 @@ class TerrariumView(context: Context) : View(context) {
         val t = now / 1000f
         val asleep = state.asleep
 
-        val back = if (asleep) Color.rgb(12, 14, 26) else Color.rgb(24, 32, 30)
+        val dt = if (lastFrameMs == 0L) 0f else ((now - lastFrameMs) / 1000f).coerceIn(0f, 0.1f)
+        lastFrameMs = now
+
+        // Light: the tank follows the room's light slowly, and dims through a dusk after bedtime.
+        val room = senses?.lux?.let { lux -> if (lux < 0f) 0.8f else ((kotlin.math.log10(lux + 1f) - 0.3f) / 2.4f).coerceIn(0f, 1f) } ?: 0.8f
+        ambient = if (ambient < 0f) room else ambient + (room - ambient) * (dt / Settings.TANK_LIGHT_SECONDS).coerceAtMost(1f)
+        val night = if (asleep) 1f else 0f
+        dusk = if (dusk < 0f) night else dusk + (night - dusk) * (dt / Settings.TANK_DUSK_SECONDS * 4f).coerceAtMost(1f)
+        val light = (0.45f + 0.55f * ambient) * (1f - 0.45f * dusk)
+        val back = mix(Color.rgb(24, 32, 30), Color.rgb(12, 14, 26), dusk, light)
         val floorTop = h * 0.82f
+        val r = minOf(w, h) * 0.15f
+        val down = senses
+        val downX = down?.downX ?: 0f
+        val downY = down?.downY ?: -1f
+        things.step(w, floorTop, r, downX, dt, now)
         val tank = ink
         if (tank == null) canvas.drawColor(back)
         else {
             // the tank behind draws the water; this view stays see-through above the floor
             tank.bgR = Color.red(back) / 255f; tank.bgG = Color.green(back) / 255f; tank.bgB = Color.blue(back) / 255f
             tank.floor = 1f - floorTop / h
+            tank.solids = things.solids(w, h)
+            // ink sinks whichever way is down, but never upward (the tank has a floor)
+            val dx = if (abs(downX) < Settings.TANK_TILT_DEADZONE) 0f else downX
+            val dy = minOf(downY, -0.3f)
+            val len = hypot(dx, dy).coerceAtLeast(1e-3f)
+            tank.downX = dx / len; tank.downY = dy / len
+            slosh(tank, downX - lastDownX, downY - lastDownY)
         }
-        floorPaint.color = if (asleep) Color.rgb(28, 32, 44) else Color.rgb(48, 58, 52)
+        lastDownX = downX; lastDownY = downY
+        floorPaint.color = mix(Color.rgb(48, 58, 52), Color.rgb(28, 32, 44), dusk, light)
         canvas.drawRect(0f, floorTop, w, h, floorPaint)
+        things.draw(canvas, light, t, state.lookingAt)
         drawFloor(canvas, floorTop, w)
 
-        drawCreature(canvas, w, floorTop, minOf(w, h) * 0.15f, now, t)
+        drawCreature(canvas, w, floorTop, r, now, t)
+        if (!asleep) feelContacts(r, now)
         drawHeard(canvas, w, floorTop)
         drawBubbles(canvas, w)
 
@@ -249,6 +298,41 @@ class TerrariumView(context: Context) : View(context) {
     }
 
     private val nextFrame = Runnable { invalidate() }
+
+    /** Day colour [a] toward night colour [b] by [k], then dimmed by [light]. */
+    private fun mix(a: Int, b: Int, k: Float, light: Float): Int {
+        fun ch(x: Int, y: Int) = ((x + (y - x) * k) * light).toInt().coerceIn(0, 255)
+        return Color.rgb(ch(Color.red(a), Color.red(b)), ch(Color.green(a), Color.green(b)), ch(Color.blue(a), Color.blue(b)))
+    }
+
+    /** Tipping the phone sloshes the water: a wave runs the way the tank now slopes. */
+    private fun slosh(tank: InkInput, ddx: Float, ddy: Float) {
+        if (abs(ddx) + abs(ddy) < 0.004f) return
+        val k = Settings.TANK_SLOSH * 6f
+        for (i in 0 until 4) {
+            val y = 0.3f + 0.15f * i
+            tank.push(InkInput.Splat(0.5f, y, ddx * k, ddy * k * 0.5f, 0f, 0f, 0f, 0.35f))
+        }
+    }
+
+    /**
+     * When its body or tail comes against a thing, the thing shivers and the creature is
+     * told. Once per contact, and not again for that thing for a little while.
+     */
+    private fun feelContacts(r: Float, now: Long) {
+        for (th in things.all) {
+            val on = things.touches(th, bodyX, bodyY, r, tailX, tailY)
+            if (on && th.item.hash !in touching) {
+                touching += th.item.hash
+                val last = contactMs[th.item.hash] ?: 0L
+                if (now - last > Settings.TANK_CONTACT_SECONDS * 1000L) {
+                    contactMs[th.item.hash] = now
+                    things.nudge(th, if (th.x > bodyX) 30f else -30f)
+                    onBumped?.invoke(th.item)
+                }
+            } else if (!on) touching -= th.item.hash
+        }
+    }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(nextFrame)
@@ -303,7 +387,18 @@ class TerrariumView(context: Context) : View(context) {
         if (energy < 0.3f && !asleep) { sy -= 0.08f; eyeH -= 0.35f }           // tired: sags, heavy lids
         if (stress > 0.5f && !asleep) dx += sin(t * 31f) * r * 0.02f * stress  // tense: trembles
 
-        val cx = w / 2 + wander + dx
+        // It drifts toward a thing it likes that it is looking at, and keeps clear of things it fears.
+        var home = w / 2
+        val target = state.lookingAt?.let { floorX[it] }
+        val liking = state.lookingAt?.let { state.feelings[it] } ?: 0.0
+        if (target != null && liking > Settings.ZERO_FEELING_SHOWS) home = target
+        for (th in things.all) {
+            val f = state.feelings[th.item.hash] ?: 0.0
+            if (f < -Settings.ZERO_FEELING_SHOWS && abs(home - th.x) < r * 2.2f) home = th.x + (if (home >= th.x) 1f else -1f) * r * 2.2f
+        }
+        home = home.coerceIn(r, w - r)
+        homeX = if (homeX.isNaN()) home else homeX + (home - homeX) * 0.01f
+        val cx = homeX + wander * (if (target != null && liking > Settings.ZERO_FEELING_SHOWS) 0.4f else 1f) + dx
         // The ghost floats: higher the longer its tail, low and curled up when asleep.
         val ghostOn = ghost != null && look != null && c.isHardwareAccelerated
         val tail = (1.8f + nights * 0.1f).coerceAtMost(3.2f) * (if (asleep) 0.45f else 1f)   // grows a little every full night
@@ -482,16 +577,16 @@ class TerrariumView(context: Context) : View(context) {
     private fun drawFloor(c: Canvas, top: Float, w: Float) {
         floorX.clear()
         floorRects.clear()
-        var x = 24f
-        for (item in state.floor.take(6)) {
-            val label = "▪ " + if (item.text.length > 14) item.text.take(13) + "…" else item.text
+        // each thing stands in the water; its label lies on the floor below it
+        for (th in things.all) {
+            val item = th.item
+            val label = if (item.text.length > 12) item.text.take(11) + "…" else item.text
             val width = smallText.measureText(label)
-            if (x + width > w - 12) break
             smallText.color = if (item.hash == state.lookingAt) Color.WHITE else Color.rgb(200, 210, 200)
-            c.drawText(label, x, top + 60f, smallText)
-            floorX[item.hash] = x + width / 2
-            floorRects += RectF(x - 18f, top + 10f, x + width + 18f, top + 100f) to item
-            x += width + 36f
+            val lx = (th.x - width / 2).coerceIn(8f, (w - width - 8f).coerceAtLeast(8f))
+            c.drawText(label, lx, top + 50f, smallText)
+            floorX[item.hash] = th.x
+            floorRects += RectF(minOf(lx, th.x - th.rx) - 12f, th.cy - th.ry - 12f, maxOf(lx + width, th.x + th.rx) + 12f, top + 80f) to item
         }
     }
 

@@ -93,7 +93,10 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
             // Growth: the grid gets finer as it ages (a reset of the tank, so only on change).
             val want = detailFor(body?.nights ?: 0)
             if (want != s.detail) s.resize(viewW, viewH, want, input.floor)
-            if (kotlin.math.abs(input.floor - s.floor) > 0.002f) s.setFloor(input.floor)
+            val things = input.solids
+            if (kotlin.math.abs(input.floor - s.floor) > 0.002f || things !== s.solids) s.setSolids(input.floor, things)
+            prm.downX = input.downX; prm.downY = input.downY
+            prm.softDrag = Settings.TANK_SOFT_DRAG
             if (input.clearRequested) { input.clearRequested = false; s.clearAll() }
 
             val step = if (asleep) 1f / 60f else 1f / 120f
@@ -103,6 +106,7 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
             while (backlog >= step * 0.999f && n < 2) {
                 if (n == 0) { for (e in events) applySplat(s, e); events.clear() }
                 if (body != null) pour(s, body, step)
+                warmth(s, things, step)
                 s.step(step, prm)
                 simTime += step
                 backlog -= step
@@ -113,10 +117,13 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
             if (events.size > 256) events.clear()
 
             // the ink look is dark ink in pale water; the smoke look glows in the dark tank
-            val paper = if (asleep) 0.5f else 1f
-            if (input.look == 1) s.render(viewW, viewH, 1, 0.93f * paper, 0.95f * paper, 0.97f * paper, Settings.INK_INK_DENSITY, Settings.INK_SHADE)
+            // (paper follows the room light and dusk, through the back colour the terrarium sets)
+            val paper = (input.bgR + input.bgG + input.bgB) / (3f * (30f / 255f))
+            val pale = (0.25f + 0.75f * paper).coerceIn(0.25f, 1f)
+            val nLights = lightsFor(things)
+            if (input.look == 1) s.render(viewW, viewH, 1, 0.93f * pale, 0.95f * pale, 0.97f * pale, Settings.INK_INK_DENSITY, Settings.INK_SHADE, lights, lightColors, nLights)
             else s.render(viewW, viewH, 0, input.bgR, input.bgG, input.bgB,
-                if (input.look == 0) Settings.INK_SMOKE_DENSITY else Settings.INK_INK_DENSITY, Settings.INK_SHADE)
+                if (input.look == 0) Settings.INK_SMOKE_DENSITY else Settings.INK_INK_DENSITY, Settings.INK_SHADE, lights, lightColors, nLights)
 
             // statistics for the Kit
             busyNs += SystemClock.elapsedRealtimeNanos() - start
@@ -128,6 +135,36 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
                 input.statFrameMs = busyNs / 1e6f / frames
                 input.statDetail = "${s.detail.name.lowercase()} (${s.simW}x${s.simH} water, ${s.dyeW}x${s.dyeH} smoke)"
                 frames = 0; busyNs = 0L; statFromNs = start
+            }
+        }
+
+        private val lights = FloatArray(16)
+        private val lightColors = FloatArray(12)
+
+        /** The glowing things, brightest first, as light pools for the display (at most 4). */
+        private fun lightsFor(things: Array<InkInput.Solid>): Int {
+            var n = 0
+            for (t in things) {
+                if (n == 4) break
+                if (t.glowR + t.glowG + t.glowB <= 0f) continue
+                val size = maxOf(t.rx, t.ry)
+                lights[n * 4] = t.x; lights[n * 4 + 1] = t.y
+                lights[n * 4 + 2] = size * Settings.TANK_GLOW_REACH
+                // a glow shows more in a dark room: the light the tank gets from the room is in the back colour
+                lights[n * 4 + 3] = 0.35f + 0.5f * (1f - ((input.bgR + input.bgG + input.bgB) / (3f * (30f / 255f))).coerceIn(0f, 1f))
+                lightColors[n * 3] = t.glowR; lightColors[n * 3 + 1] = t.glowG; lightColors[n * 3 + 2] = t.glowB
+                n++
+            }
+            return n
+        }
+
+        /** Water warmed by a glowing thing rises off it in a slow column, as above a lamp. */
+        private fun warmth(s: InkSim, things: Array<InkInput.Solid>, dt: Float) {
+            for (t in things) {
+                if (t.glowR + t.glowG + t.glowB <= 0f) continue
+                val top = t.y + t.ry * 1.25f
+                val rise = Settings.TANK_GLOW_RISE * s.simScale * min(1f, dt * 30f) * 4f
+                s.splat(t.x, top, -input.downX * rise, -input.downY * rise, 0f, 0f, 0f, (t.rx * 0.8f) * (t.rx * 0.8f), pushWidth = 1f)
             }
         }
 

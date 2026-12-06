@@ -47,7 +47,8 @@ class InkSim private constructor() {
     private lateinit var blurA: Target
     private lateinit var blurB: Target
     private val levels = ArrayList<Level>()
-    private var maskTex = 0
+    private var mask: Target? = null
+    private val maskTex get() = mask?.tex ?: 0
     private var floorY = 0f
     private var ready = false
     private var quad = 0
@@ -69,6 +70,7 @@ class InkSim private constructor() {
     private lateinit var pGradient: Prog
     private lateinit var pBlur: Prog
     private lateinit var pDisplay: Prog
+    private lateinit var pMask: Prog
 
     // ------------------------------------------------------------------ setup
 
@@ -102,6 +104,7 @@ class InkSim private constructor() {
         pGradient = prog(InkShaders.GRADIENT)
         pBlur = prog(InkShaders.BLUR)
         pDisplay = prog(InkShaders.DISPLAY)
+        pMask = prog(InkShaders.MASK)
         GLES30.glDeleteShader(vert)
 
         val ids = IntArray(1)
@@ -129,7 +132,7 @@ class InkSim private constructor() {
         return s
     }
 
-    private fun target(w: Int, h: Int, linear: Boolean = true): Target {
+    private fun target(w: Int, h: Int, linear: Boolean = true, bytes: Boolean = false): Target {
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
         val tex = ids[0]
@@ -139,7 +142,8 @@ class InkSim private constructor() {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, f)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
+        if (bytes) GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        else GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
         GLES30.glGenFramebuffers(1, ids, 0)
         val fbo = ids[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
@@ -189,37 +193,51 @@ class InkSim private constructor() {
             if (w % 2 != 0 || h % 2 != 0 || min(w, h) / 2 < 6) break
             w /= 2; h /= 2; h2 *= 4f
         }
-        setFloor(floor)
+        mask = target(simW * 2, simH * 2, linear = true, bytes = true)
+        solidCount = 0
+        setSolids(floor, emptyArray())
         stepCount = 0
         ready = true
     }
 
-    /** The floor is the only solid: a band along the bottom of the tank. */
-    fun setFloor(floor: Float) {
+    private val shapes = FloatArray(32)
+    private val kinds = FloatArray(32)
+    private var solidCount = 0
+    private var solidsSet: Array<InkInput.Solid>? = null
+
+    /**
+     * Redraw the solids: the floor band ([floor], a 0..1 height from the bottom) and the
+     * things standing in the water (at most 8). Cheap: one pass at twice the water grid.
+     */
+    fun setSolids(floor: Float, things: Array<InkInput.Solid>) {
         floorY = floor.coerceIn(0f, 0.9f)
-        val mw = simW * 2; val mh = simH * 2
-        val bytes = ByteBuffer.allocateDirect(mw * mh * 4).order(ByteOrder.nativeOrder())
-        val solidRows = (floorY * mh).roundToInt()
-        for (y in 0 until mh) {
-            val v = if (y < solidRows) 255.toByte() else 0
-            for (x in 0 until mw) { bytes.put(v); bytes.put(v); bytes.put(v); bytes.put(255.toByte()) }
+        solidsSet = things
+        solidCount = minOf(8, things.size)
+        for (i in 0 until solidCount) {
+            val t = things[i]
+            shapes[i * 4] = t.x; shapes[i * 4 + 1] = t.y; shapes[i * 4 + 2] = t.rx; shapes[i * 4 + 3] = t.ry
+            kinds[i * 4] = t.shape.toFloat(); kinds[i * 4 + 1] = if (t.soft) 1f else 0f; kinds[i * 4 + 2] = t.angle; kinds[i * 4 + 3] = 0f
         }
-        bytes.position(0)
-        if (maskTex == 0) { val ids = IntArray(1); GLES30.glGenTextures(1, ids, 0); maskTex = ids[0] }
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, maskTex)
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, mw, mh, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, bytes)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        val m = mask ?: return
+        val p = pMask
+        use(p, m.w, m.h)
+        GLES30.glUniform1f(p.u("floorY"), floorY)
+        GLES30.glUniform1f(p.u("aspect"), aspect)
+        GLES30.glUniform1i(p.u("count"), solidCount)
+        GLES30.glUniform4fv(p.u("shapes[0]"), 8, shapes, 0)
+        GLES30.glUniform4fv(p.u("kinds[0]"), 8, kinds, 0)
+        draw(m)
     }
+
+    /** The things last given to [setSolids], to tell whether they changed. */
+    val solids get() = solidsSet
 
     val floor get() = floorY
 
     fun release() {
         if (!ready) return
         listOf(velocity.read, velocity.write, dye.read, dye.write, curl, dyeTmpA, dyeTmpB, blurA, blurB).forEach(::destroy)
+        mask?.let(::destroy); mask = null
         for (l in levels) listOf(l.p.read, l.p.write, l.rhs, l.res).forEach(::destroy)
         levels.clear()
         ready = false
@@ -339,6 +357,11 @@ class InkSim private constructor() {
         var spread = 0.25f         // molecular diffusion, browser tank units
         var sharp = true           // MacCormack ink advection
         var pressureCycles = 2
+        /** Which way is down (0..1 view units, y up). */
+        var downX = 0f
+        var downY = -1f
+        /** How much soft things slow the water, per step. */
+        var softDrag = 0.12f
     }
 
     private fun diffusionRate(t: Target, dt: Float, spread: Float): Float {
@@ -443,6 +466,7 @@ class InkSim private constructor() {
         GLES30.glUniform1f(p.u("aspect"), aspect)
         GLES30.glUniform1f(p.u("time"), (stepCount % 100_000L) * dt)
         GLES30.glUniform1f(p.u("unevenness"), prm.unevenness)
+        GLES30.glUniform2f(p.u("down"), prm.downX, prm.downY)
         draw(velocity.write); velocity.swap()
 
         p = pAdvectVel
@@ -474,6 +498,7 @@ class InkSim private constructor() {
         bind(p, "uVelocity", 1, velocity.read.tex)
         bind(p, "uMask", 2, maskTex)
         GLES30.glUniform1f(p.u("damping"), exp(-prm.damping * dt))
+        GLES30.glUniform1f(p.u("softDrag"), prm.softDrag)
         draw(velocity.write); velocity.swap()
 
         advectDye(dt, prm.fade, prm)
@@ -483,7 +508,8 @@ class InkSim private constructor() {
      * Draw the tank to the screen. [look] 0 = smoke (light on dark), 1 = ink (absorbance
      * on pale water). [bg] is the tank's back colour, 0..1 RGB.
      */
-    fun render(screenW: Int, screenH: Int, look: Int, bgR: Float, bgG: Float, bgB: Float, density: Float, shade: Float) {
+    fun render(screenW: Int, screenH: Int, look: Int, bgR: Float, bgG: Float, bgB: Float, density: Float, shade: Float,
+               lights: FloatArray = NO_LIGHTS, lightColors: FloatArray = NO_LIGHTS, lightCount: Int = 0) {
         if (!ready) return
         var p: Prog
         if (shade > 0f) {
@@ -514,10 +540,16 @@ class InkSim private constructor() {
         GLES30.glUniform1f(p.u("shade"), shade)
         GLES30.glUniform1f(p.u("look"), look.toFloat())
         GLES30.glUniform3f(p.u("bg"), bgR, bgG, bgB)
+        GLES30.glUniform1f(p.u("aspect"), aspect)
+        GLES30.glUniform1i(p.u("lightCount"), minOf(4, lightCount))
+        GLES30.glUniform4fv(p.u("lights[0]"), 4, lights, 0)
+        GLES30.glUniform3fv(p.u("lightColors[0]"), 4, lightColors, 0)
         draw(null, screenW, screenH)
     }
 
     companion object {
+        private val NO_LIGHTS = FloatArray(16)
+
         /**
          * Builds the solver, or returns null with the reason logged if this phone cannot
          * run it (no half-float render targets, or a shader the driver refuses).

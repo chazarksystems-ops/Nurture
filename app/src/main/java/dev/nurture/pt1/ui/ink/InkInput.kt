@@ -37,6 +37,22 @@ class InkInput {
     @Volatile var bgR = 24 / 255f
     @Volatile var bgG = 32 / 255f
     @Volatile var bgB = 30 / 255f
+    /**
+     * Things standing in the water, replaced whole whenever one moves. Each is a solid
+     * the water flows around (or, if soft, a patch that slows it). Positions 0..1 with y up;
+     * sizes in view heights; [angle] in radians for a thing that rolls.
+     */
+    class Solid(
+        val x: Float, val y: Float, val rx: Float, val ry: Float,
+        /** 0 round, 1 spiky, 2 flat (and anything unset is drawn as a pebble: round). */
+        val shape: Int, val soft: Boolean, val angle: Float,
+        /** Light colour 0..1 if it glows, else all zero. */
+        val glowR: Float, val glowG: Float, val glowB: Float,
+    )
+    @Volatile var solids: Array<Solid> = emptyArray()
+    /** Which way is down in the tank, 0..1 view units with y up; (0, -1) when the phone is upright. */
+    @Volatile var downX = 0f
+    @Volatile var downY = -1f
     /** Highest grid the creature may grow into (the user's cap). */
     @Volatile var maxDetail = InkSim.Detail.ULTRA
     /** Set by the user to wipe the tank. */

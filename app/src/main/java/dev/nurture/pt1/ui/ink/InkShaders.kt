@@ -285,6 +285,7 @@ uniform float dt;
 uniform float aspect;
 uniform float time;
 uniform float unevenness;
+uniform vec2 down;
 float hash (vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise (vec2 p) {
   vec2 i = floor(p);
@@ -307,7 +308,7 @@ void main () {
   vec2 q = vUv * vec2(aspect, 1.0);
   float uneven = noise(q * 46.0 + vec2(0.0, time * 0.25)) + 0.5 * noise(q * 110.0 - vec2(time * 0.2, 0.0));
   float weight = 1.0 + unevenness * (uneven / 0.75 - 1.0);
-  vel.y -= sink * min(ink, 3.0) * weight * dt;
+  vel += down * sink * min(ink, 3.0) * weight * dt;   // ink sinks toward whichever way is down
   fragColor = vec4(clamp(vel, -1500.0, 1500.0), 0.0, 1.0);
 }"""
 
@@ -391,6 +392,7 @@ uniform sampler2D uPressure;
 uniform sampler2D uVelocity;
 uniform sampler2D uMask;
 uniform float damping;
+uniform float softDrag;
 void main () {
   float C = texture(uPressure, vUv).x;
   float L = texture(uPressure, vL).x;
@@ -399,6 +401,7 @@ void main () {
   float solid = step(0.5, texture(uMask, vUv).r);
   if (vL.x < 0.0 || solid > 0.5 || texture(uMask, vL).r > 0.5) vel.x = 0.0;
   if (vB.y < 0.0 || solid > 0.5 || texture(uMask, vB).r > 0.5) vel.y = 0.0;
+  vel *= 1.0 - softDrag * texture(uMask, vUv).g;   // a soft thing slows the water passing through it
   fragColor = vec4(vel * damping, 0.0, 1.0);
 }"""
 
@@ -412,6 +415,40 @@ void main () {
   sum += (texture(uSource, vUv + dir * 3.0) + texture(uSource, vUv - dir * 3.0)) * 0.054;
   sum += (texture(uSource, vUv + dir * 4.0) + texture(uSource, vUv - dir * 4.0)) * 0.016;
   fragColor = sum;
+}"""
+
+    /**
+     * The solids: the floor band and every thing standing in the water. Red is solid (the
+     * water goes around it), green is a soft thing (the water passes through, slowed).
+     * Things: x, y (0..1, y up) and radii in view heights; kinds: shape (0 round, 1 spiky,
+     * 2 flat), soft, angle.
+     */
+    const val MASK = HEAD + """
+uniform float floorY;
+uniform float aspect;
+uniform int count;
+uniform vec4 shapes[8];
+uniform vec4 kinds[8];
+void main () {
+  float solid = step(vUv.y, floorY);
+  float drag = 0.0;
+  for (int i = 0; i < 8; i++) {
+    if (i >= count) break;
+    vec4 s = shapes[i];
+    vec4 k = kinds[i];
+    vec2 d = vec2((vUv.x - s.x) * aspect, vUv.y - s.y);
+    float c = cos(k.z);
+    float n = sin(k.z);
+    d = vec2(c * d.x + n * d.y, -n * d.x + c * d.y);
+    vec2 q = d / max(s.zw, vec2(1e-4));
+    float r = length(q);
+    float edge = 1.0;
+    if (k.x > 0.5 && k.x < 1.5) edge = 0.74 + 0.26 * cos(7.0 * atan(q.y, q.x));   // spiky: a seven-pointed star
+    float inside = step(r, edge);
+    if (k.y > 0.5) drag = max(drag, inside * (1.0 - smoothstep(0.5 * edge, edge, r)));
+    else solid = max(solid, inside);
+  }
+  fragColor = vec4(solid, drag, 0.0, 1.0);
 }"""
 
     /**
@@ -430,6 +467,10 @@ uniform float density;
 uniform float shade;
 uniform float look;
 uniform vec3 bg;
+uniform float aspect;
+uniform int lightCount;
+uniform vec4 lights[4];      // x, y (0..1, y up), reach (view heights), strength
+uniform vec3 lightColors[4];
 float thick (vec2 uv, sampler2D t) {
   return 1.0 - exp(-0.9 * dot(max(texture(t, uv).rgb, 0.0), vec3(0.3333)));
 }
@@ -473,6 +514,16 @@ void main () {
     col *= 1.0 - min(1.4 * shadow * cover, 0.7);
     col += (paper - col) * min(1.1 * lit * cover, 0.6);
   }
+  // Light from glowing things: a pool in the water, caught brighter by smoke or ink near it.
+  vec3 pool = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    if (i >= lightCount) break;
+    vec2 d = vUv - lights[i].xy;
+    d.x *= aspect;
+    pool += lightColors[i] * lights[i].w * exp(-dot(d, d) / (lights[i].z * lights[i].z));
+  }
+  float body = 1.0 - exp(-dot(amount, vec3(0.3333)) * density);
+  col += pool * (look < 0.5 ? (0.45 + 1.2 * body) : (0.12 + 0.4 * body));
   float m = smoothstep(0.35, 0.65, texture(uMask, vUv).r);
   col = mix(col, back, m);
   // dither away banding in the dark gradients

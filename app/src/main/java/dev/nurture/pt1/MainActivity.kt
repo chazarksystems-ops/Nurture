@@ -70,6 +70,8 @@ class MainActivity : Activity() {
             onTouched = { creature.touched() }
             onHeld = { creature.held() }
             onWhy = { creature.why(it) }
+            onBumped = { creature.bumped(it.hash) }
+            senses = creature.senses
             onItemTapped = { item ->
                 askText("Name it", "one word for \"${item.text.take(30)}\"") { creature.name(item.hash, it) }
             }

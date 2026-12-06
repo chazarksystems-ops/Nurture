@@ -47,6 +47,8 @@ data class UiState(
     val floor: List<FloorItem> = emptyList(),
     /** Hash of the floor item it is looking at right now. */
     val lookingAt: String? = null,
+    /** How it feels about each thing on the floor, by hash: -1 feared to 1 liked. Its body shows it by keeping near or away. */
+    val feelings: Map<String, Double> = emptyMap(),
     /** Bedtime review: the thought it is replaying for a pat or a poke. */
     val review: Bubble? = null,
     /** Unused on this branch (the LLM arm showed text as it was generated). */
@@ -152,6 +154,8 @@ class Creature(private val context: Context) {
     fun onOpen() {
         telemetry.start(scope)
         senses.onShake = { scope.launch { shaken() } }
+        senses.onTilt = { scope.launch { moved("tilt") } }
+        senses.onRock = { scope.launch { moved("rock") } }
         senses.start()
         if (loop?.isActive == true) return
         telemetry.mindState = if (drives.asleep) "asleep" else "resting"
@@ -307,6 +311,59 @@ class Creature(private val context: Context) {
         if (gain >= 0.5 && thinking.tryLock()) {
             try { respond("shaken")?.let { express(it, voiced = true) }; publish() } finally { thinking.unlock() }
         }
+    }
+
+    /**
+     * Its body or tail came against a thing in the tank. It turns to the thing, and the
+     * touch itself is felt in the body: a spiky thing pricks, a soft one is a comfort
+     * (more so when it is tired or tense), anything else is just there. Those are
+     * innate, like the feel of a touch; what it learns is which things, and which
+     * features, usually feel that way, so it can come to keep clear of spiky things
+     * without being told what spiky is.
+     */
+    fun bumped(itemHash: String) = scope.launch {
+        if (stopped() || drives.asleep) return@launch
+        val item = floor.firstOrNull { it.hash == itemHash } ?: return@launch
+        val now = System.currentTimeMillis()
+        tick()
+        val ref = refOf(item.text)
+        attending = item
+        learner.attend(ref, "contact", now)
+        val felt = when {
+            "shape:1" in item.props -> Settings.TANK_PRICK
+            "soft:1" in item.props -> if (drives.energy < 40 || drives.stress > 40) Settings.TANK_SOFT_COMFORT else Settings.TANK_SOFT_PLAIN
+            else -> 0L
+        }
+        if (felt != 0L) learner.feel(ref, felt, "contact", now)
+        if (felt < 0) { drives.stress += 2.0; drives.clamp() }
+        express(when {
+            felt < 0 -> Expression.FLINCH
+            felt > 0 -> Expression.SQUISH
+            else -> Expression.LOOK
+        })
+        record(EntryKind.CONTACT, when {
+            felt < 0 -> "Pricked itself on \"${item.text.take(60)}\"."
+            felt > 0 -> "Leaned against \"${item.text.take(60)}\"."
+            else -> "Brushed against \"${item.text.take(60)}\"."
+        }, ref)
+        publish()
+    }
+
+    /**
+     * The tank was tipped or rocked. Both are bare stimuli it habituates to. Rocking
+     * when it is tired settles it a little (innate, as for a baby); a tip it has not
+     * felt for a while makes it look about.
+     */
+    private fun moved(how: String) {
+        if (drives.asleep || stopped()) return
+        val gain = learner.sense(how, System.currentTimeMillis())
+        if (how == "rock" && drives.energy < 45) {
+            drives.stress -= 3.0 * gain
+            drives.clamp()
+            express(Expression.YAWN)
+        } else if (gain >= 0.5) express(Expression.LOOK)
+        record(EntryKind.MOTION, if (how == "rock") "The tank was rocked." else "The tank tipped.")
+        publish()
     }
 
     /** Double-tap on something it said. It has no idea what "why" is: it only notices the attention and tries again. */
@@ -474,6 +531,8 @@ class Creature(private val context: Context) {
             options += Notice("looked at a thing: \"${item.text.take(80)}\"", item = item, weight = 4)
         }
         senses.lightWord()?.let { now ->
+            // the light as a bare stimulus, logged with its time so a daily rhythm can be learned later
+            if (lastLight != now) learner.sense("light:$now", System.currentTimeMillis())
             if (lastLight != null && lastLight != now) options += Notice("the light changed. now it is $now", weight = 5)
             else options += Notice("the light is $now")
             lastLight = now
@@ -686,6 +745,7 @@ class Creature(private val context: Context) {
             heard = heard,
             floor = floor.toList(),
             lookingAt = attending?.hash,
+            feelings = floor.associate { it.hash to runCatching { learner.liking(refOf(it.text)) }.getOrDefault(0.0) },
             mind = mind ?: when {
                 learnerError != null -> "cannot open its memory"
                 learner.fault != null -> "cannot save: not learning"
