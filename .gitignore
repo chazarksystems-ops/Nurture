@@ -1,0 +1,32 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+app/.cxx/
+.kotlin/
+.externalNativeBuild/
+captures/
+local.properties
+*.apk
+*.aab
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Models and adapters (download separately)
+*.gguf
+*.safetensors
+*.bin
+
+# Secrets
+*.jks
+*.keystore
+.env
+*.pem
+google-services.json
