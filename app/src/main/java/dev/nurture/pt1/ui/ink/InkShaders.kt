@@ -121,6 +121,13 @@ float noise (vec2 p) {
   return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
+// noise that changes in place over time instead of travelling
+float boil (vec2 p, float t) {
+  float i = floor(t);
+  float f = fract(t);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(noise(p + vec2(37.0, 17.0) * mod(i, 64.0)), noise(p + vec2(37.0, 17.0) * mod(i + 1.0, 64.0)), f);
+}
 float smin (float a, float b, float s) {
   float h = clamp(0.5 + 0.5 * (b - a) / s, 0.0, 1.0);
   return mix(b, a, h) - s * h * (1.0 - h);
@@ -168,9 +175,13 @@ void main () {
   float tailness = smoothstep(0.0, 0.5 * r, dHead);
   // the edge is never still or round: slow billows plus finer, faster ripples
   vec2 np = p / r;
-  float n = (noise(np * 1.6 + vec2(0.0, time * 0.5)) - 0.5)
-          + 0.5 * (noise(np * 3.9 + vec2(time * 0.35, time * 0.8)) - 0.5);
-  d += n * r * (0.16 + 0.22 * wisp + tailness * along * 0.5);
+  // The noise used to slide straight down at a steady speed and reached right through the
+  // body, so its rows showed as a band rolling down through the creature like a bad TV
+  // picture. Now it churns in place, sits at a slant, and only the edge is stirred.
+  float n = (boil(mat2(0.8, -0.6, 0.6, 0.8) * np * 1.6, time * 0.5) - 0.5)
+          + 0.5 * (boil(mat2(0.6, 0.8, -0.8, 0.6) * np * 3.9, time * 0.8 + 0.5) - 0.5);
+  float nearEdge = smoothstep(-0.6 * r, -0.1 * r, d);
+  d += n * r * (0.16 + 0.22 * wisp + tailness * along * 0.5) * nearEdge;
   float dens = 1.0 - smoothstep(-0.32 * r, 0.06 * r, d);
   float core = 1.0 - smoothstep(-0.85 * r, -0.2 * r, d);
   // the tail is too thin for its core to level off, so it peaked along the spine and the
