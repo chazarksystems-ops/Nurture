@@ -218,6 +218,7 @@ class Creature(private val context: Context) {
         val forms = WordBook.tokens(text).distinct().take(Settings.ZERO_WORDS_PER_TALK)
         if (forms.isEmpty()) { express(Expression.PERK); return@launch }
         thinking.withLock {
+            if (drives.asleep) return@launch   // it was tucked in while these words waited their turn
             val heard = learner.hear(forms, floor.map { refOf(it.text) }.distinct(), attending?.let { refOf(it.text) }, "talk", System.currentTimeMillis())
             afterHearing(heard, said.hash)
         }

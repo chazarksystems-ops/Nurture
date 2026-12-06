@@ -70,6 +70,10 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
 
     val retractedCount: Int get() = retracted.size
 
+    /** Word counts for a screen. Safe to call from another thread while the creature is learning. */
+    @Synchronized fun understands(): Int = mind.understands
+    @Synchronized fun says(): Int = mind.says
+
     /** Tests only: the next write fails the way a full or failing disk would. */
     internal fun failWritesForTest() { log.failWrites = true }
 

@@ -147,10 +147,10 @@ class MainActivity : Activity() {
 
     private fun showStatus() {
         val s = creature.ui.value
-        val m = creature.learner.mind
+        val m = creature.learner
         status.text = if (s.trouble != null) "${s.mind} · tap Kit for details"
         else if (s.mind == "bedtime") "bedtime: tap the sound to pat it, hold to poke it, or let it pass"
-        else "${s.mind} · understands ${m.understands} · says ${m.says} · ${if (voice.muted) "muted" else "sound on"}"
+        else "${s.mind} · understands ${m.understands()} · says ${m.says()} · ${if (voice.muted) "muted" else "sound on"}"
     }
 
     /**

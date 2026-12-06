@@ -109,7 +109,8 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
                 n++
             }
             if (backlog > step) backlog = 0f
-            events.clear()
+            // On a frame with no step the touches and puffs are kept for the next one, not lost.
+            if (events.size > 256) events.clear()
 
             // the ink look is dark ink in pale water; the smoke look glows in the dark tank
             val paper = if (asleep) 0.5f else 1f

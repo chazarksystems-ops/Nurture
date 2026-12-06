@@ -241,7 +241,17 @@ class TerrariumView(context: Context) : View(context) {
         drawBubbles(canvas, w)
 
         // About 30 frames a second awake, 8 asleep: easy on the battery.
-        if (isAttachedToWindow) postInvalidateDelayed(if (asleep) 120L else 33L)
+        // One timer only: every extra redraw (a new state, a movement) used to start another
+        // repeating timer, so the view crept up to the screen's full rate and the tail sped up.
+        removeCallbacks(nextFrame)
+        if (isAttachedToWindow) postDelayed(nextFrame, if (asleep) 120L else 33L)
+    }
+
+    private val nextFrame = Runnable { invalidate() }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(nextFrame)
+        super.onDetachedFromWindow()
     }
 
     private fun drawCreature(c: Canvas, w: Float, floorTop: Float, r: Float, now: Long, t: Float) {

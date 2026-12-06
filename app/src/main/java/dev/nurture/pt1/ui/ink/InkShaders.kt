@@ -143,7 +143,14 @@ void main () {
     vec2 ba = b - a;
     float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
     float u = (float(i) + h) / 5.0;
-    float ds = length(pa - ba * h) - r * (0.52 * (1.0 - pow(u, 1.5)) + 0.04);
+    // The plain distance to the spine has a crease along it (a V), which the depth
+    // shading lit up as a line running down through the body. Rounding the bottom of
+    // the V keeps the same edge and the same depth at the centre, with no crease.
+    float rad = r * (0.52 * (1.0 - pow(u, 1.5)) + 0.04);
+    float soft = 0.3 * rad;
+    vec2 off = pa - ba * h;
+    float edge = sqrt(rad * rad + soft * soft);
+    float ds = (sqrt(dot(off, off) + soft * soft) - edge) * (rad / (edge - soft));
     if (ds < dTail) { dTail = ds; along = u; }
   }
   float d = smin(dHead, dTail, 0.35 * r);
