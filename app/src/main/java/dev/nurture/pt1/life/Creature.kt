@@ -58,7 +58,22 @@ data class UiState(
     val brainName: String = "",
     /** Why the creature is held still (its memory cannot be opened or saved to), or null. */
     val trouble: String? = null,
+    /** False until the user first touches the glass (or talks, or makes a thing): until then it is a faint cloud. */
+    val met: Boolean = true,
+    /** It is facing the user: words said now are about "you". */
+    val facingYou: Boolean = false,
+    /** Hash of a thing it glances at because a heard word half means it (partial understanding). */
+    val glanceAt: String? = null,
+    /** A first-time moment, shown once as a small card. */
+    val card: Card? = null,
+    /** One plain hint for a new user, or null once they have done each thing once. */
+    val hint: String? = null,
+    /** The colour feature it likes best ("hue:4"), which tints its body from night 2. */
+    val likedHue: String? = null,
 )
+
+/** A milestone card: shown once, with the logged evidence. [id] changes for each new card. */
+data class Card(val id: Long, val text: String)
 
 /** One thing the creature notices. The text is for the transcript only: the learner never reads it. */
 private data class Notice(
@@ -147,6 +162,34 @@ class Creature(private val context: Context) {
     private var reviewing = false
     private var reviewAnswer: CompletableDeferred<Unit>? = null
     private var lastWantTryMs = 0L
+    /** Until when it is facing the user (words then are about "you"). */
+    private var facingYouUntil = 0L
+    /** When the user last touched, talked or made a thing. */
+    private var lastUserMs = 0L
+    /** A thing it glances at (partial understanding), and until when. */
+    private var glance: Pair<String, Long>? = null
+    private var card: Card? = null
+    /** Whether the user has touched the glass yet. Before that it is a faint cloud and shows no signs. */
+    private var met: Boolean = prefs.getBoolean("met", false) || transcript.recent(500).any {
+        it.kind == EntryKind.TALK_IN || it.kind == EntryKind.TOUCH || it.kind == EntryKind.ITEM || it.kind == EntryKind.NAMING
+    }
+
+    init {
+        // A creature that was already being raised before these milestones existed: mark what it has
+        // already done, so it is not shown "first" cards or beginner hints for things long past.
+        if (!prefs.getBoolean("pacing.v1", false)) {
+            val e = prefs.edit().putBoolean("pacing.v1", true)
+            if (met) {
+                val past = transcript.recent(500)
+                if (past.any { it.kind == EntryKind.PAT }) e.putBoolean("first.rewarded", true).putBoolean("hint.rewarded", true)
+                if (past.any { it.kind == EntryKind.NAMING }) e.putBoolean("hint.named", true)
+                if (runCatching { learner.understands() > 0 }.getOrDefault(false)) e.putBoolean("first.understood", true)
+                if (runCatching { learner.says() > 0 }.getOrDefault(false)) e.putBoolean("first.said", true)
+                e.putBoolean("met", true)
+            }
+            e.apply()
+        }
+    }
 
     // ---------------------------------------------------------------- lifecycle
 
@@ -219,12 +262,17 @@ class Creature(private val context: Context) {
     fun feed(name: String, props: List<String> = emptyList()) = scope.launch {
         if (stopped()) return@launch
         tick()
+        userHere()
         // The label carries the properties so they can be seen on the floor. Same label, same thing.
         val text = if (props.isEmpty()) name else "$name (${Things.describe(props)})"
         val isNew = floor.none { it.text.equals(text, ignoreCase = true) } &&
             transcript.recent(500).none { it.kind == EntryKind.ITEM && it.text.equals(text, ignoreCase = true) }
         drives.energy += if (isNew) Settings.FEED_ENERGY else Settings.FEED_REPEAT_ENERGY
-        if (isNew) drives.curiosity += Settings.FEED_NEW_CURIOSITY
+        val early = isNew && prefs.getInt("thingsEver", 0) < Settings.EARLY_THINGS
+        if (isNew) {
+            drives.curiosity += Settings.FEED_NEW_CURIOSITY * (if (early) Settings.EARLY_THING_CURIOSITY else 1.0)
+            prefs.edit().putInt("thingsEver", prefs.getInt("thingsEver", 0) + 1).apply()
+        }
         drives.clamp()
         val e = record(EntryKind.ITEM, text)
         learner.drop(refOf(text), System.currentTimeMillis(), props)
@@ -245,6 +293,7 @@ class Creature(private val context: Context) {
     fun talk(text: String) = scope.launch {
         if (stopped()) return@launch
         tick()
+        userHere()
         val said = record(EntryKind.TALK_IN, text)
         drives.social -= Settings.TALK_SOCIAL_DROP
         drives.clamp()
@@ -254,8 +303,8 @@ class Creature(private val context: Context) {
         if (forms.isEmpty()) { express(Expression.PERK); return@launch }
         thinking.withLock {
             if (drives.asleep) return@launch   // it was tucked in while these words waited their turn
-            val heard = learner.hear(forms, floor.map { refOf(it.text) }.distinct(), attending?.let { refOf(it.text) }, "talk", System.currentTimeMillis())
-            afterHearing(heard, said.hash)
+            val heard = learner.hear(forms, present(), attendedRef(), "talk", System.currentTimeMillis())
+            afterHearing(heard, said.hash, word = forms.first())
         }
     }
 
@@ -266,10 +315,19 @@ class Creature(private val context: Context) {
         val alreadyMarked = transcript.recent(60).any { (it.kind == EntryKind.PAT || it.kind == EntryKind.POKE) && it.ref == bubble.hash }
         if (bubble.tag != null || alreadyMarked) return@launch
         record(if (pat) EntryKind.PAT else EntryKind.POKE, bubble.text, ref = bubble.hash)
+        userHere()
         val sign = transcript.find(bubble.hash)?.takeIf { it.kind == EntryKind.SIGN }?.ref?.removePrefix("sign:")?.split("|")
         if (sign != null && sign.size == 2) {
             // A sign: the reward goes to doing that in that situation, so it comes back more (or less) often there.
-            learner.act(sign[0], sign[1], if (pat) 1000 else -1000, System.currentTimeMillis())
+            // A situation about one word ("heard:hello") also passes half of it to the general one ("heard").
+            val now = System.currentTimeMillis()
+            learner.act(sign[0], sign[1], if (pat) 1000 else -1000, now)
+            if (':' in sign[0]) learner.act(sign[0].substringBefore(':'), sign[1], if (pat) 500 else -500, now)
+            if (pat) {
+                if (sign[1] == "look-you") faceYou()
+                firstTime("rewarded", "First reward: it ${bubble.text}, and you tapped. It will do that a little more often when this happens again.")
+                prefs.edit().putBoolean("hint.rewarded", true).apply()
+            }
         } else {
             // If it said this about a thing, a pat confirms the word for that thing and a poke corrects it.
             learner.marker(pat, bubble.text.split(" ").filter { it.isNotBlank() }, System.currentTimeMillis(), about = saidAbout[bubble.hash])
@@ -298,6 +356,8 @@ class Creature(private val context: Context) {
         val now = System.currentTimeMillis()
         if (drives.asleep) { express(Expression.SQUISH); return@launch }
         tick()
+        userHere()
+        faceYou()
         val felt = when {
             drives.stress > 60 -> -500L                                  // too much when tense
             drives.social > Settings.ZERO_TOUCH_WELCOME_ABOVE -> 1000L   // welcome when it wants company
@@ -411,26 +471,42 @@ class Creature(private val context: Context) {
         if (drives.asleep || reviewing) return@launch
         val item = floor.firstOrNull { it.hash == itemHash } ?: return@launch
         val w = WordBook.tokens(word).firstOrNull() ?: return@launch
+        userHere()
+        prefs.edit().putBoolean("hint.named", true).apply()
         val said = record(EntryKind.NAMING, w, ref = item.hash)
         thinking.withLock {
             lookAt(item, "pointed")
-            val heard = learner.hear(listOf(w), floor.map { refOf(it.text) }.distinct(), refOf(item.text), "naming", System.currentTimeMillis())
-            afterHearing(heard, said.hash, turn = false)
+            val heard = learner.hear(listOf(w), present(), refOf(item.text), "naming", System.currentTimeMillis())
+            afterHearing(heard, said.hash, turn = false, word = w)
         }
     }
 
     /** What its body does after hearing words. */
-    private fun afterHearing(heard: HeardResult, replyTo: String, turn: Boolean = true) {
-        // Comprehension shows in the body: a word it understands turns it toward the thing.
-        val target = if (turn) heard.lookAt?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } } else null
+    private fun afterHearing(heard: HeardResult, replyTo: String, turn: Boolean = true, word: String? = null) {
+        // Comprehension shows in the body: a word it understands turns it toward the thing (or to you).
+        val toYou = turn && heard.lookAt == YOU
+        val target = if (turn && !toYou) heard.lookAt?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } } else null
         if (target != null) lookAt(target, "word")
-        if (heard.newlyUnderstood.isNotEmpty()) record(EntryKind.NOTE, "Understands now: ${heard.newlyUnderstood.joinToString(", ")}")
+        if (toYou) faceYou()
+        // Half understood: it glances at what the word half means, without turning.
+        val glanced = if (turn) heard.glance else null
+        if (glanced == YOU) faceYou(Settings.GLANCE_MS)
+        else glanced?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } }?.let { glance = it.hash to System.currentTimeMillis() + Settings.GLANCE_MS; scope.launch { delay(Settings.GLANCE_MS + 50); publish() } }
+        if (heard.newlyUnderstood.isNotEmpty()) {
+            record(EntryKind.NOTE, "Understands now: ${heard.newlyUnderstood.joinToString(", ")}")
+            val w = heard.newlyUnderstood.first()
+            val times = learner.wordInfo(w)?.second ?: 0
+            val about = learner.mind.words[w]?.meaning?.let { if (it == YOU) "you" else thingName(it).substringBefore(" (") } ?: "something"
+            firstTime("understood", "First word understood: \"$w\" means $about to it, after hearing it $times times. It can say it after a sleep.")
+        }
         if (heard.lost.isNotEmpty()) record(EntryKind.NOTE, "No longer sure of: ${heard.lost.joinToString(", ")}")
         // Spoken to: it may show that it noticed (and that can be rewarded), or carry on as it was.
-        val shown = respond("heard", replyTo)
+        val shown = respond(if (word != null) "heard:$word" else "heard", replyTo)
         express(when {
             heard.newlyUnderstood.isNotEmpty() -> Expression.EXCITED
-            target != null -> Expression.HAPPY
+            target != null || toYou -> Expression.HAPPY
+            heard.lost.isNotEmpty() -> Expression.LOOK            // it looks from one thing to another: unsure
+            glanced != null -> Expression.CURIOUS
             else -> shown ?: Expression.LOOK
         })
         publish()
@@ -483,6 +559,8 @@ class Creature(private val context: Context) {
         if (!drives.asleep) return@launch
         val hours = (System.currentTimeMillis() - drives.sleptAtMs) / 3_600_000.0
         val full = hours >= Settings.FULL_NIGHT_HOURS
+        val today = java.time.LocalDate.now().toString()
+        val nap = !full && hours * 60 >= Settings.NAP_MINUTES && prefs.getString("napDay", "") != today
         drives.asleep = false
         var newWords = emptyList<String>()
         if (full) {
@@ -491,15 +569,58 @@ class Creature(private val context: Context) {
             prefs.edit().putInt("nights", nights).apply()
             // Sleep settling: words it understood can be said from this morning on.
             newWords = learner.night(System.currentTimeMillis())
-        } else {
+        } else if (nap) {
+            // A nap settles a word or two (once a day). It is not a night: it does not age.
+            newWords = learner.nap(System.currentTimeMillis())
+            if (newWords.isNotEmpty()) prefs.edit().putString("napDay", today).apply()
+        } else if (hours * 60 < Settings.NAP_MINUTES) {
             drives.stress += Settings.INTERRUPTED_NIGHT_STRESS
         }
         drives.clamp()
         telemetry.mindState = "resting"
-        record(EntryKind.WAKE, if (full) "Woke after a full night (night $nights)." else "Woken early (%.1f h). Groggy.".format(hours))
-        express(if (full) Expression.EXCITED else Expression.YAWN)
-        if (newWords.isNotEmpty()) record(EntryKind.NOTE, "Woke up able to say ${newWords.size} new word(s): ${newWords.joinToString(", ")}")
+        record(EntryKind.WAKE, when {
+            full -> "Woke after a full night (night $nights)."
+            nap || hours * 60 >= Settings.NAP_MINUTES -> "Woke from a nap (%.0f min).".format(hours * 60)
+            else -> "Woken early (%.1f h). Groggy.".format(hours)
+        })
+        express(if (full || nap) Expression.EXCITED else Expression.YAWN)
+        if (newWords.isNotEmpty()) {
+            record(EntryKind.NOTE, "Woke up able to say ${newWords.size} new word(s)${if (nap) " after a nap" else ""}: ${newWords.joinToString(", ")}")
+            if (nap) firstTime("nap", "First nap word: ${newWords.joinToString(", ")} settled while it napped. A full night settles up to 8.")
+        }
+        if (full) BODY_STEPS[nights]?.let { record(EntryKind.NOTE, "Grew overnight: $it"); showCard("Night $nights: $it") }
+        // It wakes facing you, and may greet you with a word it has for you.
+        if (full || nap) scope.launch {
+            delay(1500)
+            thinking.withLock {
+                if (drives.asleep) return@withLock
+                faceYou()
+                respond("woke")?.let { express(it, voiced = true) }
+                publish()
+            }
+        }
         publish()
+    }
+
+    /**
+     * The first touch on the glass. A new creature is a faint cloud until then;
+     * now it gathers itself into its body and, once formed, looks at you.
+     */
+    fun meet() = scope.launch {
+        if (met || stopped()) return@launch
+        met = true
+        prefs.edit().putBoolean("met", true).apply()
+        userHere()
+        record(EntryKind.NOTE, "Gathered itself together.")
+        publish()
+        delay(Settings.ARRIVAL_SECONDS * 1000L)
+        thinking.withLock {
+            if (drives.asleep) return@withLock
+            faceYou()
+            val key = learner.sign("met", listOf("look-you"), rng, System.currentTimeMillis())
+            SIGNS[key]?.let { record(EntryKind.SIGN, it.first, ref = "sign:met|$key"); express(it.second, voiced = true) }
+            publish()
+        }
     }
 
     // ---------------------------------------------------------------- living
@@ -508,9 +629,11 @@ class Creature(private val context: Context) {
     private suspend fun idleMoment() {
         tick()
         attending = null
+        if (!met) { express(Expression.LOOK); publish(); return }   // a faint cloud drifting: no lines yet
         val notice = pickNotice()
         val urgent = notice.kind == EntryKind.WANT
-        if (!urgent && notice.item == null && Math.random() < Settings.WORDLESS_CHANCE) {
+        val away = System.currentTimeMillis() - lastUserMs > Settings.ACTIVE_SECONDS * 1000
+        if (!urgent && ((notice.item == null && Math.random() < Settings.WORDLESS_CHANCE) || (away && Math.random() > Settings.IDLE_SIGN_AWAY_CHANCE))) {
             express(wordlessMood())
             publish()
             return
@@ -553,7 +676,9 @@ class Creature(private val context: Context) {
             // It goes for whatever is still most novel to it; a familiar thing holds less interest.
             val nowLook = System.currentTimeMillis()
             // It is drawn to what it likes and keeps away from what it fears.
-            val item = floor.maxByOrNull { learner.novelty(refOf(it.text), nowLook) + learner.liking(refOf(it.text)) }!!
+            val early = floor.take(Settings.EARLY_THINGS).toSet().takeIf { prefs.getInt("thingsEver", 0) <= Settings.EARLY_THINGS + 1 } ?: emptySet()
+            val item = floor.maxByOrNull { learner.novelty(refOf(it.text), nowLook) + learner.liking(refOf(it.text)) +
+                (if (it in early && it.looks < 10) Settings.EARLY_THING_NOVELTY else 0.0) }!!
             options += Notice("looked at a thing: \"${item.text.take(80)}\"", item = item, weight = 4)
         }
         senses.lightWord()?.let { now ->
@@ -604,16 +729,15 @@ class Creature(private val context: Context) {
             novelty > 0.6 -> Expression.CURIOUS         // something still new to it
             else -> Expression.BLIP
         })
-        notice.item?.let {
-            if (it.looks >= Settings.ZERO_ITEM_LOOKS) { floor.remove(it); if (attending === it) attending = null }
-            saveFloor()
-        }
+        // Things stay until the user takes them out; a familiar one just holds less interest.
+        notice.item?.let { saveFloor() }
         publish()
     }
 
     /** It turns to a thing. Returns how novel the thing still was. */
     private fun lookAt(item: FloorItem, cause: String): Double {
         attending = item
+        facingYouUntil = 0L
         item.looks++
         thingNames[refOf(item.text)] = item.text
         return learner.attend(refOf(item.text), cause, System.currentTimeMillis())
@@ -632,16 +756,21 @@ class Creature(private val context: Context) {
     private fun respond(ctx: String, replyTo: String? = null): Expression? {
         val now = System.currentTimeMillis()
         lastWasWord = false
-        val word = learner.say(attending?.let { refOf(it.text) }, rng, now)
+        val about = attendedRef()
+        val word = learner.say(about, rng, now)
         if (word != null) {
             val entry = record(EntryKind.TALK_OUT, word, ref = replyTo ?: attending?.hash)
-            attending?.let { saidAbout[entry.hash] = refOf(it.text); if (saidAbout.size > 200) saidAbout.clear() }
+            about?.let { saidAbout[entry.hash] = it; if (saidAbout.size > 200) saidAbout.clear() }
             lastWasWord = true
+            firstTime("said", "First word said: \"$word\"${if (about == YOU) " to you" else ""}. Tap it to reward, hold if it got it wrong.")
             return Expression.EXCITED
         }
-        val key = learner.sign(ctx, SIGNS_FOR.getValue(ctx), rng, now)
+        val base = ctx.substringBefore(':')
+        val options = signsFor(base)
+        val key = if (base != ctx) learner.signIn(ctx, base, options, rng, now) else learner.sign(ctx, options, rng, now)
         val sign = SIGNS[key] ?: return null   // "none": it carries on as it was
         record(EntryKind.SIGN, sign.first, ref = "sign:$ctx|$key")
+        if (key == "look-you") faceYou()
         return sign.second
     }
 
@@ -745,6 +874,55 @@ class Creature(private val context: Context) {
     /** The words of the last lesson that can still be taken back, for the science kit. Null if there is none. */
     fun lastLessonWords(): String? = learner.lastLesson?.strs("forms")?.joinToString(" ")
 
+    // ---------------------------------------------------------------- pacing helpers
+
+    /** The things present to it: everything on the floor, and you. */
+    private fun present(): List<String> = (floor.map { refOf(it.text) } + YOU).distinct()
+
+    /** What it is attending to right now: you (for a few seconds after it looks at you), a thing, or nothing. */
+    private fun attendedRef(): String? =
+        if (System.currentTimeMillis() < facingYouUntil) YOU else attending?.let { refOf(it.text) }
+
+    /** It turns to face you for [ms]; words said meanwhile are about you. */
+    private fun faceYou(ms: Long = Settings.FACING_YOU_SECONDS * 1000) {
+        facingYouUntil = System.currentTimeMillis() + ms
+        attending = null
+        scope.launch { delay(ms + 50); publish() }
+    }
+
+    /** The user did something: it counts as present for a while, and has met the creature. */
+    private fun userHere() {
+        lastUserMs = System.currentTimeMillis()
+        if (!met) meet()
+    }
+
+    /** The signs it can choose from in [base], fewer when it is young. */
+    private fun signsFor(base: String): List<String> =
+        (SIGNS_FOR[base] ?: SIGNS_FOR.getValue("idle")) + (if (nights >= Settings.SIGNS_WIDEN_AT_NIGHT) SIGNS_LATER[base].orEmpty() else emptyList())
+
+    /** A milestone: recorded in the diary and shown as a card, only the first time. */
+    private fun firstTime(key: String, text: String) {
+        if (prefs.getBoolean("first.$key", false)) return
+        prefs.edit().putBoolean("first.$key", true).apply()
+        record(EntryKind.NOTE, "Milestone: $text")
+        showCard(text)
+    }
+
+    private fun showCard(text: String) {
+        card = Card(System.currentTimeMillis(), text)
+        publish()
+    }
+
+    /** One plain hint at a time for a new user; each goes for good once it has been done. */
+    private fun hint(): String? = when {
+        !met -> "Touch the glass."
+        drives.asleep -> null
+        !prefs.getBoolean("hint.rewarded", false) -> "When a line rises, tap it to reward it, or hold it to discourage."
+        learner.understands() == 0 -> "Say hello while it is looking at you."
+        !prefs.getBoolean("hint.named", false) && floor.isNotEmpty() -> "Tap a thing and give it a word."
+        else -> null
+    }
+
     // ---------------------------------------------------------------- state
 
     private fun tick() {
@@ -781,7 +959,21 @@ class Creature(private val context: Context) {
             trouble = trouble,
             asleep = drives.asleep,
             brainName = "near-zero learner",
+            met = met,
+            facingYou = System.currentTimeMillis() < facingYouUntil && !drives.asleep,
+            glanceAt = glance?.takeIf { it.second > System.currentTimeMillis() }?.first,
+            card = card,
+            hint = hint(),
+            likedHue = runCatching { learner.favourite("hue") }.getOrNull(),
         )
+        // First like and first fear, from what its body now shows.
+        val fs = _ui.value.feelings
+        floor.firstOrNull { (fs[it.hash] ?: 0.0) > Settings.ZERO_FEELING_SHOWS }?.let {
+            firstTime("like", "First like: it has come to like the ${it.text.substringBefore(" (")}, and things that share its features.")
+        }
+        floor.firstOrNull { (fs[it.hash] ?: 0.0) < -Settings.ZERO_FEELING_SHOWS }?.let {
+            firstTime("fear", "First fear: it keeps clear of the ${it.text.substringBefore(" (")}, and things that share its features.")
+        }
     }
 
     private fun loadFloor(): MutableList<FloorItem> {
@@ -856,11 +1048,37 @@ class Creature(private val context: Context) {
          * All start equally likely; rewards change that, one situation at a time.
          */
         val SIGNS_FOR = mapOf(
-            "heard" to listOf("look-you", "tilt", "peek", "none"),
-            "touched" to listOf("look-you", "wiggle", "hop", "shrink"),
-            "shaken" to listOf("look-you", "shrink", "peek", "none"),
-            "thing" to listOf("tilt", "hop", "peek", "look-you"),
-            "idle" to listOf("look-you", "wiggle", "peek", "sigh", "none"),
+            "heard" to listOf("look-you", "peek", "none"),
+            "touched" to listOf("look-you", "wiggle", "shrink"),
+            "shaken" to listOf("look-you", "shrink", "none"),
+            "thing" to listOf("tilt", "peek", "look-you"),
+            "idle" to listOf("look-you", "peek", "sigh", "none"),
+            "woke" to listOf("look-you", "wiggle", "none"),
+        )
+
+        /** Signs that join in from night [Settings.SIGNS_WIDEN_AT_NIGHT]: its repertoire grows with age, not with care. */
+        val SIGNS_LATER = mapOf(
+            "heard" to listOf("tilt"),
+            "touched" to listOf("hop"),
+            "shaken" to listOf("peek"),
+            "thing" to listOf("hop"),
+            "idle" to listOf("wiggle"),
+            "woke" to listOf("hop"),
+        )
+
+        /** The user, as a referent: words said while it faces you come to mean you. */
+        const val YOU = "you"
+
+        /** What grows each night of the first week, by night. Growth comes with nights slept, never with care given. */
+        val BODY_STEPS = mapOf(
+            1 to "its tail is a little longer.",
+            2 to "a tint of the colour it likes best has come into its ink.",
+            3 to "its ink is finer and more detailed.",
+            4 to "it has new ways to answer (a tilt, a hop, a wiggle).",
+            5 to "it is a little bigger.",
+            6 to "its edges curl and wisp more.",
+            7 to "its ink is finer again.",
+            14 to "its ink is at its finest.",
         )
     }
 }

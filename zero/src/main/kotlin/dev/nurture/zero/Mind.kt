@@ -34,6 +34,12 @@ data class Params(
     val temperature: Double = 0.3,
     /** Most words that can move from understood to said in one night. */
     val maxPromotions: Int = 8,
+    /** Most words that can settle during a daytime nap. */
+    val napPromotions: Int = 2,
+    /** A word not yet understood makes it glance at its best referent once that link is this strong (about 2 namings). */
+    val glanceAt: Double = 0.5,
+    /** Rewards in a word's own situation take over from the general one after about this many of them. */
+    val ownContextAfter: Int = 3,
     /** False freezes all learning: the "frozen learner" control. */
     val plastic: Boolean = true,
 )
@@ -111,7 +117,7 @@ class Mind(val params: Params = Params()) {
             "touch" -> onTouch(e)
             "marker" -> onMarker(e)
             "act" -> onAct(e)
-            "night" -> e.strs("promoted").forEach { f ->
+            "night", "nap" -> e.strs("promoted").forEach { f ->
                 words[f]?.takeIf { it.state == WordState.UNDERSTOOD }?.let { it.state = WordState.SAID; it.saidNight = nights }
             }
         }
@@ -185,11 +191,25 @@ class Mind(val params: Params = Params()) {
         words.values.filter { it.state == WordState.SAID && it.referent == referent }
             .sortedWith(compareByDescending<Word> { it.strength }.thenBy { it.form }).firstOrNull()?.form
 
-    /** Understood words waiting for a night, oldest understanding first. */
-    fun readyToSettle(): List<String> =
+    /** Understood words waiting for a night (or a nap), oldest understanding first. */
+    fun readyToSettle(max: Int = params.maxPromotions): List<String> =
         words.values.filter { it.state == WordState.UNDERSTOOD }
             .sortedWith(compareBy<Word> { it.understoodNight }.thenBy { it.form })
-            .take(params.maxPromotions).map { it.form }
+            .take(max).map { it.form }
+
+    /**
+     * Partial understanding: for a word it does not understand yet, the thing
+     * among [present] it already half links the word to (strength at least
+     * [Params.glanceAt], and ahead of the rest). Null when there is none.
+     */
+    fun glanceFor(form: String, present: Collection<String>): String? {
+        val w = words[form] ?: return null
+        if (w.state != WordState.HEARD) return null
+        val top = w.ranked(present)
+        if (top.isEmpty() || top[0].second < params.glanceAt) return null
+        if (top.size > 1 && top[0].second - top[1].second < params.understoodMargin / 2) return null
+        return top[0].first
+    }
 
     val understands: Int get() = words.values.count { it.state != WordState.HEARD }
     val says: Int get() = words.values.count { it.state == WordState.SAID }
@@ -279,6 +299,23 @@ class Mind(val params: Params = Params()) {
         return options.last()
     }
 
+    /** How many rewards it has had for anything in [ctx]. */
+    fun rewardsIn(ctx: String): Int = actions.subMap("$ctx|", "$ctx|\uffff").values.sumOf { it.n }
+
+    /**
+     * Softmax choice in a situation that has a general form ([base], such as
+     * "heard") and a particular one ([ctx], such as "heard:hello"). Until the
+     * particular one has had [Params.ownContextAfter] rewards, what was learned
+     * in the general one carries over; after that the particular one decides.
+     */
+    fun pickActionIn(ctx: String, base: String, options: List<String>, rng: Rng): String {
+        val own = (rewardsIn(ctx).toDouble() / params.ownContextAfter).coerceIn(0.0, 1.0)
+        val weights = options.map { StrictMath.exp((own * q(ctx, it) + (1 - own) * q(base, it)) / params.temperature) }
+        var roll = rng.nextDouble() * weights.sum()
+        for (i in options.indices) { roll -= weights[i]; if (roll < 0) return options[i] }
+        return options.last()
+    }
+
     // ---------------------------------------------------------------- controls
 
     /** Ablation: wipe what it learned about words, leaving everything else. For experiments only. */
@@ -306,7 +343,7 @@ class Mind(val params: Params = Params()) {
 
     companion object {
         /** Bump when [apply] changes meaning, so old logs are not replayed under new rules unnoticed. */
-        const val VERSION = "zero-0.3"
+        const val VERSION = "zero-0.4"
 
         /**
          * The sounds it can make from birth: a motor prior, like a baby's babble.

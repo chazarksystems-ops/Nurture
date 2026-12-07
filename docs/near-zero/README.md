@@ -74,11 +74,12 @@ Both were open questions. They are easy to change.
 
 ```
 cd zero
-../gradlew test     # 25 tests: log integrity, identity, taking back, save faults, replay, learning rules, controls
+../gradlew test     # 32 tests: log integrity, identity, taking back, save faults, replay, learning rules, controls, pacing
 ../gradlew pilot    # headless pilot, prints the receipt
+../gradlew pace     # first-session pacing study
 ```
 
-See [pilot-receipt.md](pilot-receipt.md) for the first run.
+See [pilot-receipt.md](pilot-receipt.md) for the first run, and [PACING.md](PACING.md) for how the first minutes, day and week are paced.
 
 ## Not built or not checked yet
 

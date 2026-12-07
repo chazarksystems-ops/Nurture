@@ -8,8 +8,27 @@ object Settings {
     // --- Near-zero arm (this branch): no model, it learns everything from play ---
     /** Rest between idle moments, in seconds. Short, because a moment costs almost nothing without a model. */
     const val ZERO_REST_SECONDS = 8L
-    /** A thing leaves the floor after it has been looked at this many times. */
-    const val ZERO_ITEM_LOOKS = 40
+    // --- Pacing of the first minutes, day and week (docs/near-zero/PACING.md). Starting guesses to tune. ---
+    /** Seconds the creature takes to gather itself out of a faint cloud after the very first touch. */
+    const val ARRIVAL_SECONDS = 25
+    /** After it looks at you (or you touch it), words said within this many seconds are about you. */
+    const val FACING_YOU_SECONDS = 8L
+    /** The user counts as present for this long after a touch, a word or a thing. */
+    const val ACTIVE_SECONDS = 30L
+    /** Chance an idle moment brings a sign line while the user is away (about one a minute at 8 s rests). */
+    const val IDLE_SIGN_AWAY_CHANCE = 0.13
+    /** How long a glance (partial understanding) lasts, in milliseconds. */
+    const val GLANCE_MS = 1800L
+    /** A daytime tuck-in this long or longer is a nap: up to 2 understood words settle (once a day). */
+    const val NAP_MINUTES = 30
+    /** Its first few things ever are extra interesting to it. */
+    const val EARLY_THINGS = 5
+    const val EARLY_THING_NOVELTY = 0.5
+    const val EARLY_THING_CURIOSITY = 1.5
+    /** From this night on it has more signs to choose from (tilt, hop, wiggle join in). */
+    const val SIGNS_WIDEN_AT_NIGHT = 4
+    /** How long a milestone card stays up, in seconds. */
+    const val CARD_SECONDS = 10L
     /** How long "Undo" stays up after a thing is taken out of the tank. */
     const val TAKE_OUT_UNDO_SECONDS = 6
     /** At most this many words of one Talk message reach it. */
@@ -127,7 +146,7 @@ object Settings {
     // --- Drives (spec) ---
     const val ENERGY_START = 80.0
     const val CURIOSITY_START = 50.0
-    const val SOCIAL_START = 20.0
+    const val SOCIAL_START = 35.0
     const val STRESS_START = 0.0
 
     const val ENERGY_FALL_PER_WAKING_HOUR = 4.0

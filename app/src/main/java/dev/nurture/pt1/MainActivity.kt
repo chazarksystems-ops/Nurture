@@ -66,6 +66,10 @@ class MainActivity : Activity() {
     private lateinit var wordsChip: TextView
     private lateinit var soundChip: TextView
     private lateinit var hint: TextView
+    private lateinit var cardView: TextView
+    private var cardJob: Job? = null
+    /** The last milestone card shown, so each is shown once. */
+    private var shownCard = 0L
     private lateinit var notice: LinearLayout
     private lateinit var sleepIcon: ImageView
     private lateinit var sleepLabel: TextView
@@ -88,6 +92,7 @@ class MainActivity : Activity() {
             onHeld = { creature.held() }
             onWhy = { creature.why(it) }
             onBumped = { creature.bumped(it.hash) }
+            onFirstTouch = { creature.meet() }
             senses = creature.senses
             onItemTapped = { item -> askWord(item) }
             onItemHeld = { item -> showThingMenu(item) }
@@ -117,6 +122,15 @@ class MainActivity : Activity() {
         hint = TextView(this).apply {
             setTextColor(DIM); textSize = 13f; setPadding(dp(6), dp(8), dp(6), 0)
         }
+        // A first-time moment: shown once, quietly, and kept in the diary. Tap to put it away.
+        cardView = TextView(this).apply {
+            setTextColor(TEXT); textSize = 14f
+            background = rounded(PANEL, dp(14).toFloat(), ACCENT)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            elevation = dp(4).toFloat()
+            visibility = View.GONE
+            setOnClickListener { visibility = View.GONE }
+        }
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), 0)
@@ -128,6 +142,7 @@ class MainActivity : Activity() {
                 addView(soundChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             })
             addView(hint)
+            addView(cardView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
         // A line that comes up for a few seconds, with one thing to tap ("Undo").
         notice = LinearLayout(this).apply {
@@ -177,6 +192,7 @@ class MainActivity : Activity() {
                 sleepLabel.text = if (s.asleep) "Wake" else "Tuck in"
                 sleepIcon.setImageDrawable(Icon(if (s.asleep) Icon.Kind.WAKE else Icon.Kind.SLEEP, ACCENT))
                 showStatus()
+                s.card?.let { c -> if (c.id != shownCard) { shownCard = c.id; showCard(c.text) } }
                 s.trouble.let { if (it == null) askedAbout = null else if (it != askedAbout) { askedAbout = it; askAboutTrouble(it) } }
             }
         }
@@ -203,6 +219,7 @@ class MainActivity : Activity() {
         val line = when {
             s.trouble != null -> "Something is wrong with its memory. Tap Kit for details."
             s.mind == "bedtime" -> "Bedtime: tap what it did to reward it, hold to discourage it, or let it pass."
+            s.hint != null -> s.hint
             s.floor.isEmpty() && !s.asleep -> "The tank is empty. Tap Things to make something for it."
             else -> null
         }
@@ -443,6 +460,13 @@ class MainActivity : Activity() {
     }
 
     /** Shows a line over the tank for a few seconds, with one thing to tap. */
+    private fun showCard(text: String) {
+        cardJob?.cancel()
+        cardView.text = text
+        cardView.visibility = View.VISIBLE
+        cardJob = ui.launch { delay(Settings.CARD_SECONDS * 1000L); cardView.visibility = View.GONE }
+    }
+
     private fun showNotice(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
         noticeJob?.cancel()
         notice.removeAllViews()

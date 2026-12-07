@@ -215,18 +215,19 @@ class InkView(context: Context, val input: InkInput) : GLSurfaceView(context) {
 
             // the creature itself: the ink is drawn toward its form, gaps left for the face
             val (r, g, bl) = dyeFor(0.35f + 0.65f * b.red, 0.35f + 0.65f * b.green, 0.35f + 0.65f * b.blue,
-                Settings.INK_BODY * (if (b.asleep) 0.6f else 0.65f + 0.35f * b.energy) * (1f - 0.3f * b.lonely))
+                Settings.INK_BODY * (if (b.asleep) 0.6f else 0.65f + 0.35f * b.energy) * (1f - 0.3f * b.lonely) * (0.3f + 0.7f * b.formed))
             form.x = b.x; form.y = b.y; form.r = b.r
             form.headRx = b.headRx; form.headUp = b.headUp; form.headDown = b.headDown
             System.arraycopy(b.joints, 0, form.joints, 0, 12)
             form.red = r; form.green = g; form.blue = bl
-            form.fill = 1f - exp(-Settings.INK_FORM_RATE * dt)
-            form.gap = 1f - exp(-60f * dt)
+            // a new creature is a loose cloud until it is met, then the ink gathers into its form
+            form.fill = 1f - exp(-Settings.INK_FORM_RATE * (0.03f + 0.97f * b.formed * b.formed) * dt)
+            form.gap = 1f - exp(-60f * ((b.formed - 0.6f) * 2.5f).coerceIn(0f, 1f) * dt)
             System.arraycopy(b.eyes, 0, form.eyes, 0, 4); form.eyeRx = b.eyeRx; form.eyeRy = b.eyeRy
             System.arraycopy(b.mouth, 0, form.mouth, 0, 4)
             form.time = simTime % 1000f
-            form.wisp = (0.25f + 0.6f * b.stress).coerceIn(0f, 1f)
-            form.reach = Settings.INK_REACH * (1f + 0.6f * b.stress)
+            form.wisp = (0.25f + 0.6f * b.stress + b.wisp + 0.5f * (1f - b.formed)).coerceIn(0f, 1f)
+            form.reach = Settings.INK_REACH * (1f + 0.6f * b.stress) * (1f + 2f * (1f - b.formed))
             form.far = 1f - exp(-Settings.INK_FAR_FADE * dt)
             s.body(form)
 

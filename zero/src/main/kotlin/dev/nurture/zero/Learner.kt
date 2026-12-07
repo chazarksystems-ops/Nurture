@@ -6,7 +6,13 @@ import java.io.File
 data class TouchResponse(val gain: Double, val valence: Double)
 
 /** What hearing words did: words that just became understood, and something a known word made it look at. */
-data class HeardResult(val newlyUnderstood: List<String>, val lookAt: String?, val lost: List<String> = emptyList())
+data class HeardResult(
+    val newlyUnderstood: List<String>,
+    val lookAt: String?,
+    val lost: List<String> = emptyList(),
+    /** Partial understanding: something it half links a heard word to, and glances at. Null if none (or if [lookAt] is set). */
+    val glance: String? = null,
+)
 
 /** What it said, and whether that was a real word or babble. */
 data class Utterance(val forms: List<String>, val isWord: Boolean)
@@ -118,10 +124,12 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
         val had = forms.filter { mind.words[it]?.let { w -> w.state != WordState.HEARD } == true }
         // Comprehension is read before this exposure can teach anything.
         val lookAt = forms.firstNotNullOfOrNull { mind.lookFor(it, present) }
+        val glance = if (lookAt != null) null else forms.firstNotNullOfOrNull { mind.glanceFor(it, present) }
         emit(t, "label", mapOf("forms" to forms, "present" to present.sorted(), "attended" to attended, "source" to source))
         return HeardResult(
             before.filter { mind.words[it]?.state == WordState.UNDERSTOOD }.distinct(), lookAt,
             had.filter { mind.words[it]?.state == WordState.HEARD }.distinct(),
+            glance,
         )
     }
 
@@ -177,6 +185,38 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
         emit(t, "sign", mapOf("ctx" to ctx, "action" to action))
         return action
     }
+
+    /**
+     * Like [sign], in a particular situation ([ctx], such as "heard:hello") that
+     * has a general form ([base]): it leans on what was learned in general until
+     * the particular situation has rewards of its own.
+     */
+    @Synchronized fun signIn(ctx: String, base: String, options: List<String>, rng: Rng, t: Long): String {
+        val action = mind.pickActionIn(ctx, base, options, rng)
+        emit(t, "sign", mapOf("ctx" to ctx, "base" to base, "action" to action))
+        return action
+    }
+
+    /** Rewards it has had for anything it did in [ctx]. */
+    @Synchronized fun rewardsIn(ctx: String): Int = mind.rewardsIn(ctx)
+
+    /**
+     * A daytime nap: up to [Params.napPromotions] understood words settle and can
+     * be said from now on. It does not add a night (age). Returns the words.
+     */
+    @Synchronized fun nap(t: Long): List<String> {
+        val promoted = mind.readyToSettle(mind.params.napPromotions)
+        if (promoted.isEmpty()) return emptyList()
+        emit(t, "nap", mapOf("promoted" to promoted)) ?: return emptyList()
+        return promoted
+    }
+
+    /** The feature of [kind] (such as "hue") it likes best, if any is liked at least [above]. For the body's tint. */
+    @Synchronized fun favourite(kind: String, above: Double = 0.05): String? =
+        mind.prefs.filter { it.key.startsWith("$kind:") && it.value.q >= above }.maxByOrNull { it.value.q }?.key
+
+    /** A word's state and how many times it was heard, for milestone cards. */
+    @Synchronized fun wordInfo(form: String): Pair<WordState, Int>? = mind.words[form]?.let { it.state to it.heard }
 
     /** A full night's sleep: understood words settle and can be said from now on. Returns tonight's words. */
     @Synchronized fun night(t: Long): List<String> {

@@ -65,6 +65,8 @@ class TerrariumView(context: Context) : View(context) {
 
     /** The creature's body or tail brushed against a thing (at most every few seconds per thing). */
     var onBumped: ((FloorItem) -> Unit)? = null
+    /** Any touch on the glass before the creature has met the user: it gathers itself together. */
+    var onFirstTouch: (() -> Unit)? = null
 
     /** The ink tank behind this view, or null to draw the plain background and shader tail. */
     var ink: InkInput? = null
@@ -136,6 +138,8 @@ class TerrariumView(context: Context) : View(context) {
     private var tailReady = false
     private val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 255, 255, 255) }
     private var hover = -1f
+    /** How formed it is, 0 a faint cloud to 1 its whole body. A new creature gathers itself after the first touch. */
+    private var formed = -1f
     private var lastBodyX = Float.NaN
     private var lastBodyY = 0f
     private var lastBodyMs = 0L
@@ -183,6 +187,7 @@ class TerrariumView(context: Context) : View(context) {
 
     fun render(newState: UiState, newDrives: Drives) {
         if (state.asleep && !newState.asleep) nights = creaturePrefs.getInt("nights", 0)   // it may have grown overnight
+        if (formed < 0f) formed = if (newState.met) 1f else 0f
         state = newState
         drives = newDrives.copy()
         things.sync(newState.floor)
@@ -230,6 +235,7 @@ class TerrariumView(context: Context) : View(context) {
 
     @Suppress("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!state.met && event.actionMasked == MotionEvent.ACTION_DOWN) onFirstTouch?.invoke()
         if (carry(event)) return true
         ink?.let { stir(it, event) }
         return gestures.onTouchEvent(event)
@@ -361,8 +367,14 @@ class TerrariumView(context: Context) : View(context) {
         things.draw(canvas, light, t, state.lookingAt)
         drawFloor(canvas, floorTop, w)
 
-        drawCreature(canvas, w, floorTop, r, now, t)
-        if (!asleep) feelContacts(r, now)
+        // It gathers itself over ARRIVAL_SECONDS once met; it grows a little at night 5 (BODY_STEPS).
+        if (state.met && formed < 1f) formed = (formed.coerceAtLeast(0f) + dt / Settings.ARRIVAL_SECONDS).coerceAtMost(1f)
+        val ease = formed.coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
+        val grown = if (nights >= 5) 1.08f else 1f
+        val rBody = r * grown * (0.45f + 0.55f * ease)
+        drawCreature(canvas, w, floorTop, rBody, now, t)
+        if (!asleep && formed >= 1f) feelContacts(rBody, now)
+        if (formed < 1f) postInvalidateOnAnimation()
         drawHeard(canvas, w, floorTop)
         drawBubbles(canvas, w)
         drawOutLine(canvas, w)
@@ -478,7 +490,7 @@ class TerrariumView(context: Context) : View(context) {
         val cx = homeX + wander * (if (target != null && liking > Settings.ZERO_FEELING_SHOWS) 0.4f else 1f) + dx
         // The ghost floats: higher the longer its tail, low and curled up when asleep.
         val ghostOn = ghost != null && look != null && c.isHardwareAccelerated
-        val tail = (1.8f + nights * 0.1f).coerceAtMost(3.2f) * (if (asleep) 0.45f else 1f)   // grows a little every full night
+        val tail = (1.8f + (if (nights >= 1) 0.3f else 0f) + nights * 0.1f).coerceAtMost(3.4f) * (if (asleep) 0.45f else 1f)   // grows every full night, most after the first
         val hoverTarget = if (!ghostOn) 1.05f else if (asleep) 0.95f else 1.0f + tail * 0.5f + sin(t * 0.8f) * 0.05f
         hover = if (hover < 0f) hoverTarget else hover + (hoverTarget - hover) * 0.08f
         val baseY = floorTop - r * hover
@@ -487,9 +499,10 @@ class TerrariumView(context: Context) : View(context) {
 
         // --- where the eyes go when no movement is steering them
         if (on == null && !asleep) {
-            val item = state.lookingAt?.let { floorX[it] }
+            val item = (state.lookingAt ?: state.glanceAt)?.let { floorX[it] }
             when {
                 now - touchMs < 1200 -> { lookX = ((touchX - cx) / r).coerceIn(-1f, 1f); lookY = ((touchY - cy) / r).coerceIn(-1f, 1f) }
+                state.facingYou -> { lookX = 0f; lookY = -0.15f }      // it faces you, out of the glass
                 item != null -> { lookX = ((item - cx) / (w * 0.3f)).coerceIn(-1f, 1f); lookY = 0.9f }
                 thinking -> { lookX = sin(t * 2f) * 0.4f; lookY = -0.8f }
                 else -> { lookX = sin(t * 0.5f) * 0.3f * curiosity; lookY = lonely * 0.3f }
@@ -500,7 +513,13 @@ class TerrariumView(context: Context) : View(context) {
         val baseHue = if (ghostOn) 222f else 265f        // the ghost is blue-white, the blob lilac
         val redden = if (ghostOn) 125f else 80f
         hsv[0] = (baseHue - lonely * 45f + stress * redden + (if (thinking) sin(t * 3f) * 8f else 0f) + 360f) % 360f
-        hsv[1] = (0.12f + curiosity * 0.22f + stress * 0.2f).coerceIn(0f, 1f)
+        // From night 2 a tint of the colour it likes best comes into its body (BODY_STEPS).
+        val liked = state.likedHue?.substringAfter(':')?.toIntOrNull()?.let { LIKED_HUES.getOrNull(it) }
+        if (nights >= 2 && liked != null) {
+            val d = ((liked - hsv[0] + 540f) % 360f) - 180f
+            hsv[0] = (hsv[0] + d * 0.35f + 360f) % 360f
+        }
+        hsv[1] = (0.12f + curiosity * 0.22f + stress * 0.2f + (if (nights >= 2 && liked != null) 0.12f else 0f)).coerceIn(0f, 1f)
         hsv[2] = if (asleep) 0.42f else (0.55f + energy * 0.45f).coerceIn(0f, 1f)
         bodyPaint.color = Color.HSVToColor(hsv)
 
@@ -518,7 +537,7 @@ class TerrariumView(context: Context) : View(context) {
             val lk = look!!
             lk.color = bodyPaint.color
             lk.sx = sx; lk.sy = sy; lk.reach = reach
-            lk.wisp = (0.25f + stress * 0.6f + (if (thinking) 0.15f else 0f)).coerceIn(0f, 1f)
+            lk.wisp = (0.25f + stress * 0.6f + (if (thinking) 0.15f else 0f) + (if (nights >= 6) 0.12f else 0f)).coerceIn(0f, 1f)
             lk.glow = if (asleep) 0.35f else (0.45f + energy * 0.55f + env * 0.15f).coerceIn(0f, 1.2f)
             lk.alpha = if (asleep) 0.8f else (0.95f - lonely * 0.3f).coerceIn(0.5f, 1f)   // lonely: fades a little
             for (i in 0 until 6) { lk.joints[i * 2] = tailX[i]; lk.joints[i * 2 + 1] = tailY[i] }
@@ -546,7 +565,7 @@ class TerrariumView(context: Context) : View(context) {
         val ex = r * 0.3f * sx
         val eyeY = cy - r * 0.22f * sy + lookY * r * 0.12f
         val eyeX = cx + lookX * r * 0.14f
-        val er = r * (if (inkOn) 0.16f else if (ghostOn) 0.13f else 0.1f)
+        val er = r * (if (inkOn) 0.16f else if (ghostOn) 0.13f else 0.1f) * ((formed - 0.5f) * 2f).coerceIn(0f, 1f)
         val tall = if (ghostOn || inkOn) 1.45f else 1f      // the ghost has big, tall, dark eyes
         val shut = asleep || blink || eyeH < 0.25f
         if (inkOn) {
@@ -619,6 +638,8 @@ class TerrariumView(context: Context) : View(context) {
             r * 0.8f * sx / h, r * 0.8f * syUp / h, r * 0.8f * syDown / h,
             floatArrayOf(eyeLx / w, 1f - eyeY / h, eyeRx / w, 1f - eyeY / h), eyeW / h, eyeH / h,
             floatArrayOf(mouthX / w, 1f - mouthY / h, mouthW / h, mouthH / h),
+            formed.coerceIn(0f, 1f),
+            if (nights >= 6) 0.12f else 0f,
         )
     }
 
@@ -733,5 +754,10 @@ class TerrariumView(context: Context) : View(context) {
         c.save(); c.translate(left + 28f, bottom - bh + 16f); layout.draw(c); c.restore()
         if (bubble != null && a > 40) bubbleRects += rect to bubble
         return rect.top
+    }
+
+    private companion object {
+        /** Hue in degrees for each colour a thing can have (Things.HUES: red, orange, yellow, green, blue, purple). */
+        val LIKED_HUES = listOf(0f, 30f, 55f, 125f, 215f, 280f)
     }
 }

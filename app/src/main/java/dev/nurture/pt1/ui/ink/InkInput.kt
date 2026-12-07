@@ -25,6 +25,10 @@ class InkInput {
         val eyes: FloatArray, val eyeRx: Float, val eyeRy: Float,
         /** A mouth gap: x, y, half-width, half-height (zero size = none). */
         val mouth: FloatArray,
+        /** 0 a faint cloud (a new creature before the first touch) to 1 fully formed. */
+        val formed: Float = 1f,
+        /** Extra raggedness at its edge, grown with nights. */
+        val wisp: Float = 0f,
     )
 
     class Splat(val x: Float, val y: Float, val vx: Float, val vy: Float, val r: Float, val g: Float, val b: Float, val radius: Float)
