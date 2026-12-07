@@ -40,11 +40,24 @@ data class Params(
     val glanceAt: Double = 0.5,
     /** Rewards in a word's own situation take over from the general one after about this many of them. */
     val ownContextAfter: Int = 3,
+    /** A word said about a thing also binds to the thing's features, at this share of the rate. */
+    val featureRate: Double = 0.7,
+    /** A feature whose link to a word is this strong is part of the kind of thing the word means. */
+    val kindCoreAt: Double = 0.7,
+    /** A word can mean a kind of thing only after it was said about this many different things. */
+    val kindExamples: Int = 2,
+    /** Associability (Pearce-Hall): how much of the last surprise a feature's learning rate keeps. */
+    val assocKeep: Double = 0.7,
+    /** A feeling this far from what it expected of a thing is a surprise: it looks again (its interest comes back). */
+    val surpriseAt: Double = 0.6,
     /** False freezes all learning: the "frozen learner" control. */
     val plastic: Boolean = true,
 )
 
 enum class WordState { HEARD, UNDERSTOOD, SAID }
+
+/** Prefix of a word's meaning when it means a kind of thing (a set of features) rather than one thing. */
+const val KIND = "kind:"
 
 class Word(val form: String) {
     var state = WordState.HEARD
@@ -64,6 +77,10 @@ class Word(val form: String) {
     val v = TreeMap<String, Double>()
     /** Raw co-occurrence counts, kept as the evidence behind [v]. */
     val cooc = TreeMap<String, Int>()
+    /** Association strength to each feature of things it was said about (shape, colour, size...). */
+    val fv = TreeMap<String, Double>()
+    /** The different things it was said about while it was looking at them. */
+    val examples = java.util.TreeSet<String>()
 
     /** Referents, strongest first; ties broken by id so replay is exact. */
     fun ranked(among: Collection<String>? = null): List<Pair<String, Double>> =
@@ -96,6 +113,10 @@ class Mind(val params: Params = Params()) {
     /** Action values, keyed "context|action". */
     val actions = TreeMap<String, ActionStat>()
     private val hab = TreeMap<String, Hab>()
+    /** Associability of each feature: high after surprises, so it learns about them faster (Pearce-Hall). */
+    val assoc = TreeMap<String, Double>()
+    /** The last surprise each thing gave it: how far a feeling was from what it expected. */
+    val surprise = TreeMap<String, Double>()
     var nights = 0
         private set
     var events = 0L
@@ -134,7 +155,13 @@ class Mind(val params: Params = Params()) {
         val present = e.strs("present")
         val attended = e.str("attended")
         val targets = if (attended != null) listOf(attended) else present
-        val rate = params.alpha * (if (attended != null) 1.0 else params.unattendedFactor)
+        // How ready it was to learn (its drives), logged with the event so replay is exact. Old events: 1.
+        val gain = (e.num("gain") ?: 1000L) / 1000.0
+        val rate = params.alpha * gain * (if (attended != null) 1.0 else params.unattendedFactor)
+        // Said about a thing it was looking at: the word also binds to that thing's features,
+        // and away from the features of the other things present.
+        val seen = attended?.let { features[it] }?.takeIf { it.isNotEmpty() }
+        val around = if (seen != null) present.flatMap { features[it] ?: emptyList() }.toSet() + seen else emptySet()
         for (form in e.strs("forms")) {
             val w = words.getOrPut(form) { Word(form) }
             w.heard++
@@ -142,6 +169,13 @@ class Mind(val params: Params = Params()) {
             for (r in (w.v.keys + targets).toSortedSet()) {
                 val cur = w.v[r] ?: 0.0
                 w.v[r] = cur + rate * ((if (r in targets) 1.0 else 0.0) - cur)
+            }
+            if (seen != null) {
+                w.examples += attended!!
+                for (f in (w.fv.keys + around).toSortedSet()) {
+                    val cur = w.fv[f] ?: 0.0
+                    w.fv[f] = cur + rate * params.featureRate * ((if (f in seen) 1.0 else 0.0) - cur)
+                }
             }
             judge(w)
         }
@@ -158,18 +192,58 @@ class Mind(val params: Params = Params()) {
         val (best, strength) = top[0]
         val lead = strength - (top.getOrNull(1)?.second ?: 0.0)
         val share = ((w.cooc[best] ?: 0) - (w.against[best] ?: 0)).toDouble() / w.heard
+        val kind = kindOf(w)
         if (w.state == WordState.HEARD) {
             if (strength >= params.understoodAt && lead >= params.understoodMargin && share >= params.understoodShare) {
                 w.state = WordState.UNDERSTOOD
                 w.understoodNight = nights
                 w.meaning = best
+            } else if (kind != null) {
+                w.state = WordState.UNDERSTOOD
+                w.understoodNight = nights
+                w.meaning = kind
             }
+        } else if (w.meaning?.startsWith(KIND) == true) {
+            // A kind of thing: it holds while the evidence still points at a kind (which may sharpen).
+            if (kind != null) w.meaning = kind else lose(w)
         } else if (strength < params.loseAt || share < params.loseShare || best != w.meaning) {
-            w.state = WordState.HEARD
-            w.understoodNight = -1; w.saidNight = -1; w.meaning = null
-            w.lost++
+            // Said about a second, similar thing: rather than lose the word, it may now mean the kind.
+            if (kind != null) w.meaning = kind else lose(w)
         }
     }
+
+    private fun lose(w: Word) {
+        w.state = WordState.HEARD
+        w.understoodNight = -1; w.saidNight = -1; w.meaning = null
+        w.lost++
+    }
+
+    /** The features that make up a word's kind, strongest links only. */
+    fun coreOf(w: Word): List<String> = w.fv.filter { it.value >= params.kindCoreAt }.keys.toList()
+
+    private fun hasAll(thing: String, core: List<String>): Boolean {
+        val fs = features[thing] ?: return false
+        return core.all { it in fs }
+    }
+
+    /**
+     * The kind of thing a word means, as "kind:" and its core features, or null.
+     * Needs [Params.kindExamples] different things that share the core, and those
+     * things must account for at least [Params.understoodShare] of its hearings.
+     */
+    private fun kindOf(w: Word): String? {
+        if (w.examples.size < params.kindExamples) return null
+        val core = coreOf(w)
+        if (core.isEmpty()) return null
+        val fitting = w.examples.filter { hasAll(it, core) }
+        if (fitting.size < params.kindExamples) return null
+        val share = (fitting.sumOf { w.cooc[it] ?: 0 } - fitting.sumOf { w.against[it] ?: 0 }).toDouble() / w.heard
+        return if (share >= params.understoodShare) KIND + core.joinToString(",") else null
+    }
+
+    /** Whether [thing] is of the kind [meaning] names. */
+    fun isKind(meaning: String, thing: String): Boolean =
+        meaning.startsWith(KIND) && hasAll(thing, meaning.removePrefix(KIND).split(","))
 
     /** Forced choice: which of [present] does it take [form] to mean? Null means it has no idea (guess). */
     fun choose(form: String, present: Collection<String>): String? {
@@ -183,12 +257,17 @@ class Mind(val params: Params = Params()) {
     fun lookFor(form: String, present: Collection<String>): String? {
         val w = words[form] ?: return null
         if (w.state == WordState.HEARD) return null
+        val m = w.meaning
+        if (m != null && m.startsWith(KIND)) {
+            // A kind: the thing here that fits it, the most familiar one first.
+            return present.filter { isKind(m, it) }.sortedWith(compareByDescending<String> { w.v[it] ?: 0.0 }.thenBy { it }).firstOrNull()
+        }
         return w.referent?.takeIf { it in present }
     }
 
     /** The word it would say for [referent]: only words that have been through a night. */
     fun nameFor(referent: String): String? =
-        words.values.filter { it.state == WordState.SAID && it.referent == referent }
+        words.values.filter { it.state == WordState.SAID && (it.referent == referent || it.meaning?.let { m -> isKind(m, referent) } == true) }
             .sortedWith(compareByDescending<Word> { it.strength }.thenBy { it.form }).firstOrNull()?.form
 
     /** Understood words waiting for a night (or a nap), oldest understanding first. */
@@ -281,9 +360,19 @@ class Mind(val params: Params = Params()) {
      * that share those features.
      */
     private fun onFeel(e: Event) {
-        val fs = featuresOf(e.str("item") ?: return)
+        val item = e.str("item") ?: return
+        val fs = featuresOf(item)
         val error = (e.num("outcome") ?: 0L) / 1000.0 - fs.sumOf { prefs[it]?.q ?: 0.0 }
-        for (f in fs) prefs.getOrPut(f) { ActionStat() }.also { it.q += params.alpha / fs.size * error; it.n++ }
+        val size = Math.abs(error).coerceAtMost(1.0)
+        surprise[item] = size
+        for (f in fs) {
+            // Pearce-Hall: features that surprised it lately are learned about faster. Starts at 0.5 (rate x1).
+            val a = assoc[f] ?: 0.5
+            prefs.getOrPut(f) { ActionStat() }.also { it.q += params.alpha * (0.5 + a) / fs.size * error; it.n++ }
+            assoc[f] = params.assocKeep * a + (1 - params.assocKeep) * size
+        }
+        // A big surprise makes the thing interesting again: it goes back to look.
+        if (size >= params.surpriseAt) hab["see:$item"]?.let { it.h = 1.0; it.last = e.t }
     }
 
     /** How it expects a thing to feel, -1 feared to 1 liked. 0 for something with no familiar feature. */
@@ -331,11 +420,15 @@ class Mind(val params: Params = Params()) {
         for (w in words.values) {
             sb.append("w:${w.form},${w.state},${w.heard},${w.uses},${w.understoodNight},${w.saidNight},${w.meaning},${w.lost}")
             w.v.forEach { (r, x) -> sb.append(",$r=${bits(x)}/${w.cooc[r] ?: 0}/${w.against[r] ?: 0}") }
+            w.fv.forEach { (f, x) -> sb.append(",f.$f=${bits(x)}") }
+            if (w.examples.isNotEmpty()) sb.append(",ex=${w.examples.joinToString("+")}")
             sb.append(';')
         }
         touch.forEach { (g, s) -> sb.append("t:$g,${bits(s.valence)},${s.n};") }
         actions.forEach { (k, s) -> sb.append("a:$k,${bits(s.q)},${s.n};") }
         prefs.forEach { (k, s) -> sb.append("p:$k,${bits(s.q)},${s.n};") }
+        assoc.forEach { (k, a) -> sb.append("as:$k,${bits(a)};") }
+        surprise.forEach { (k, a) -> sb.append("su:$k,${bits(a)};") }
         features.forEach { (k, f) -> sb.append("f:$k=${f.joinToString(",")};") }
         hab.forEach { (k, s) -> sb.append("h:$k,${bits(s.h)},${s.last};") }
         return Canon.sha256(sb.toString())
@@ -343,7 +436,7 @@ class Mind(val params: Params = Params()) {
 
     companion object {
         /** Bump when [apply] changes meaning, so old logs are not replayed under new rules unnoticed. */
-        const val VERSION = "zero-0.4"
+        const val VERSION = "zero-0.5"
 
         /**
          * The sounds it can make from birth: a motor prior, like a baby's babble.

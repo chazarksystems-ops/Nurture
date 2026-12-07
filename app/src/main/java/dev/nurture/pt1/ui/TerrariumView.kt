@@ -67,6 +67,14 @@ class TerrariumView(context: Context) : View(context) {
     var onBumped: ((FloorItem) -> Unit)? = null
     /** Any touch on the glass before the creature has met the user: it gathers itself together. */
     var onFirstTouch: (() -> Unit)? = null
+    /** A finger stirred the water: [fast] for a hard flick, else a slow swirl. At most about once a second. */
+    var onStir: ((fast: Boolean) -> Unit)? = null
+    private var stirPath = 0f
+    private var stirPeak = 0f
+    private var stirSentMs = 0L
+    /** Where and when a finger last swirled the water, so a creature that likes swirls can drift to it. */
+    private var stirX = 0f
+    private var stirAtMs = 0L
 
     /** The ink tank behind this view, or null to draw the plain background and shader tail. */
     var ink: InkInput? = null
@@ -305,11 +313,19 @@ class TerrariumView(context: Context) : View(context) {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { lastTouchX = e.x; lastTouchY = e.y; lastTouchMs = e.eventTime }
+            MotionEvent.ACTION_DOWN -> { lastTouchX = e.x; lastTouchY = e.y; lastTouchMs = e.eventTime; stirPath = 0f; stirPeak = 0f }
             MotionEvent.ACTION_MOVE -> {
                 val dt = ((e.eventTime - lastTouchMs) / 1000f).coerceAtLeast(0.008f)
                 val dx = e.x - lastTouchX; val dy = e.y - lastTouchY
                 if (hypot(dx, dy) < 2f) return
+                // The creature feels the stir: a slow swirl or a hard flick, about once a second.
+                stirPath += hypot(dx, dy) / h
+                stirPeak = maxOf(stirPeak, hypot(dx, dy) / h / dt)
+                stirX = e.x; stirAtMs = SystemClock.uptimeMillis()
+                if (stirPath > 0.15f && e.eventTime - stirSentMs > 1000) {
+                    onStir?.invoke(stirPeak > Settings.STIR_FLICK_SPEED)
+                    stirSentMs = e.eventTime; stirPath = 0f; stirPeak = 0f
+                }
                 val steps = (hypot(dx, dy) / (h * 0.01f)).toInt().coerceIn(1, 8)
                 for (i in 1..steps) {
                     val t = i.toFloat() / steps
@@ -481,6 +497,8 @@ class TerrariumView(context: Context) : View(context) {
         val target = state.lookingAt?.let { floorX[it] }
         val liking = state.lookingAt?.let { state.feelings[it] } ?: 0.0
         if (target != null && liking > Settings.ZERO_FEELING_SHOWS) home = target
+        // It has come to enjoy swirls: it drifts toward the finger making them.
+        if (state.likesSwirl && now - stirAtMs < 1500) home = stirX
         for (th in things.all) {
             val f = state.feelings[th.item.hash] ?: 0.0
             if (f < -Settings.ZERO_FEELING_SHOWS && abs(home - th.x) < r * 2.2f) home = th.x + (if (home >= th.x) 1f else -1f) * r * 2.2f

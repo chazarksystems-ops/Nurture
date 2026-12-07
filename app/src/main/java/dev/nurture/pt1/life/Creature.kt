@@ -70,6 +70,8 @@ data class UiState(
     val hint: String? = null,
     /** The colour feature it likes best ("hue:4"), which tints its body from night 2. */
     val likedHue: String? = null,
+    /** It has come to enjoy gentle swirls: it drifts toward the finger stirring the water. */
+    val likesSwirl: Boolean = false,
 )
 
 /** A milestone card: shown once, with the logged evidence. [id] changes for each new card. */
@@ -169,6 +171,10 @@ class Creature(private val context: Context) {
     /** A thing it glances at (partial understanding), and until when. */
     private var glance: Pair<String, Long>? = null
     private var card: Card? = null
+    /** A new thing it looked to you about, and until when your touch counts as your cue about it. */
+    private var referencing: Pair<FloorItem, Long>? = null
+    private val referenceTaps = ArrayList<Long>()
+    private var lastStirLogMs = 0L
     /** Whether the user has touched the glass yet. Before that it is a faint cloud and shows no signs. */
     private var met: Boolean = prefs.getBoolean("met", false) || transcript.recent(500).any {
         it.kind == EntryKind.TALK_IN || it.kind == EntryKind.TOUCH || it.kind == EntryKind.ITEM || it.kind == EntryKind.NAMING
@@ -281,7 +287,22 @@ class Creature(private val context: Context) {
         saveFloor()
         if (!drives.asleep) express(Expression.PERK)
         publish()
-        // It chooses when to look at it; nothing is forced.
+        // Something new: it looks to you about it (social referencing). For a few seconds your touch is
+        // your cue: hold to reassure, two quick taps to warn. Otherwise it decides for itself.
+        if (isNew && !drives.asleep && met) {
+            val item = floor.last()
+            delay(1500)
+            thinking.withLock {
+                if (drives.asleep || floor.none { it === item }) return@withLock
+                faceYou(Settings.REFERENCE_SECONDS * 1000)
+                referencing = item to System.currentTimeMillis() + Settings.REFERENCE_SECONDS * 1000
+                referenceTaps.clear()
+                record(EntryKind.SIGN, "looked at you, then at the ${plain(item)}", ref = "sign:newthing|look-you")
+                express(Expression.PERK, voiced = true)
+                publish()
+                scope.launch { delay(Settings.REFERENCE_SECONDS * 1000 + 100); publish() }
+            }
+        }
     }
 
     /**
@@ -303,7 +324,7 @@ class Creature(private val context: Context) {
         if (forms.isEmpty()) { express(Expression.PERK); return@launch }
         thinking.withLock {
             if (drives.asleep) return@launch   // it was tucked in while these words waited their turn
-            val heard = learner.hear(forms, present(), attendedRef(), "talk", System.currentTimeMillis())
+            val heard = learner.hear(forms, present(), attendedRef(), "talk", System.currentTimeMillis(), learningGain())
             afterHearing(heard, said.hash, word = forms.first())
         }
     }
@@ -357,6 +378,7 @@ class Creature(private val context: Context) {
         if (drives.asleep) { express(Expression.SQUISH); return@launch }
         tick()
         userHere()
+        if (takeCue(gesture, now)) { publish(); return@launch }
         faceYou()
         val felt = when {
             drives.stress > 60 -> -500L                                  // too much when tense
@@ -382,6 +404,65 @@ class Creature(private val context: Context) {
             lastTouchThoughtMs = now
             try { respond("touched")?.let { express(it, voiced = true) }; publish() } finally { thinking.unlock() }
         }
+    }
+
+    /**
+     * While it is looking to you about a new thing, a hold reassures and two quick taps warn:
+     * the thing's feeling is set by your cue, and carries over to things like it.
+     * Returns true when the touch was taken as a cue (or as the first of two taps).
+     */
+    private fun takeCue(gesture: String, now: Long): Boolean {
+        val (item, until) = referencing ?: return false
+        if (now > until || floor.none { it === item }) { referencing = null; return false }
+        val soothe = gesture == "hold"
+        if (!soothe) {
+            referenceTaps += now
+            referenceTaps.removeAll { now - it > 1500 }
+            if (referenceTaps.size < 2) { express(Expression.BLIP); return true }
+        }
+        referencing = null
+        val ref = refOf(item.text)
+        learner.feel(ref, if (soothe) Settings.CUE_SOOTHE else Settings.CUE_ALARM, if (soothe) "soothed" else "alarmed", now)
+        if (soothe) lookAt(item, "reassured") else { attending = null; drives.stress += 3.0; drives.clamp() }
+        express(if (soothe) Expression.HAPPY else Expression.FLINCH)
+        record(EntryKind.NOTE, if (soothe) "You reassured it about the ${plain(item)}." else "You warned it about the ${plain(item)}.")
+        firstTime("cue", "It looked to you about the ${plain(item)} and took your cue: it ${if (soothe) "went to it" else "keeps clear of it"}. Things like it will feel the same.")
+        return true
+    }
+
+    /**
+     * A finger stirring the water. A slow swirl is innately pleasant (play), a hard flick startles.
+     * Both habituate; what it learns is how each usually feels, and if swirls come to feel good
+     * it drifts toward the finger that makes them.
+     */
+    fun stirred(fast: Boolean) = scope.launch {
+        if (stopped()) return@launch
+        tick()
+        userHere()
+        if (drives.asleep) { if (fast) express(Expression.SQUISH); return@launch }
+        val now = System.currentTimeMillis()
+        val gesture = if (fast) "flick" else "swirl"
+        val felt = when {
+            fast -> Settings.STIR_FLICK
+            drives.stress > 60 -> 0L
+            else -> Settings.STIR_SWIRL
+        }
+        val r = learner.touch(gesture, felt, now)
+        if (fast) { drives.stress += 3.0 * r.gain; drives.clamp() }
+        express(when {
+            r.gain < Settings.ZERO_BORED_BELOW -> Expression.YAWN
+            fast -> Expression.STARTLE
+            r.valence > 0.3 -> Expression.HAPPY
+            else -> Expression.CURIOUS
+        })
+        if (now - lastStirLogMs > 10_000) {
+            lastStirLogMs = now
+            record(EntryKind.TOUCH, if (fast) "A flick stirred the water hard." else "A finger swirled the water.")
+        }
+        if (!fast && r.gain >= 0.5 && Math.random() < 0.3 && thinking.tryLock()) {
+            try { respond("stirred")?.let { express(it, voiced = true) } } finally { thinking.unlock() }
+        }
+        publish()
     }
 
     private fun shaken() {
@@ -422,11 +503,19 @@ class Creature(private val context: Context) {
         }
         if (felt != 0L) learner.feel(ref, felt, "contact", now)
         if (felt < 0) { drives.stress += 2.0; drives.clamp() }
+        // Not what it expected of a thing like this: a double take, and it keeps going back to it.
+        val surprised = felt != 0L && learner.surprise(ref) >= Settings.SURPRISE_SHOWS
         express(when {
+            surprised -> Expression.STARTLE
             felt < 0 -> Expression.FLINCH
             felt > 0 -> Expression.SQUISH
             else -> Expression.LOOK
         })
+        if (surprised) {
+            record(EntryKind.SIGN, "did a double take at the ${plain(item)}", ref = "sign:surprised|double-take")
+            firstTime("surprise", "First surprise: the ${plain(item)} ${if (felt < 0) "pricked" else "comforted"} it, not what it expected of a thing like that. It will keep going back to it for a while.")
+            scope.launch { delay(900); express(Expression.CURIOUS) }
+        }
         record(EntryKind.CONTACT, when {
             felt < 0 -> "Pricked itself on \"${item.text.take(60)}\"."
             felt > 0 -> "Leaned against \"${item.text.take(60)}\"."
@@ -476,7 +565,7 @@ class Creature(private val context: Context) {
         val said = record(EntryKind.NAMING, w, ref = item.hash)
         thinking.withLock {
             lookAt(item, "pointed")
-            val heard = learner.hear(listOf(w), present(), refOf(item.text), "naming", System.currentTimeMillis())
+            val heard = learner.hear(listOf(w), present(), refOf(item.text), "naming", System.currentTimeMillis(), learningGain())
             afterHearing(heard, said.hash, turn = false, word = w)
         }
     }
@@ -488,6 +577,11 @@ class Creature(private val context: Context) {
         val target = if (turn && !toYou) heard.lookAt?.let { ref -> floor.firstOrNull { refOf(it.text) == ref } } else null
         if (target != null) lookAt(target, "word")
         if (toYou) faceYou()
+        if (target != null && heard.generalised) {
+            val w = word ?: ""
+            record(EntryKind.NOTE, "Used \"$w\" for something new: the ${plain(target)}.")
+            firstTime("kind", "First word for a kind of thing: you said \"$w\" and it turned to the ${plain(target)}, which it had never heard called that. To it, \"$w\" means ${learner.meaningOf(w)?.let { describeMeaning(it) } ?: "a kind of thing"}.")
+        }
         // Half understood: it glances at what the word half means, without turning.
         val glanced = if (turn) heard.glance else null
         if (glanced == YOU) faceYou(Settings.GLANCE_MS)
@@ -496,7 +590,7 @@ class Creature(private val context: Context) {
             record(EntryKind.NOTE, "Understands now: ${heard.newlyUnderstood.joinToString(", ")}")
             val w = heard.newlyUnderstood.first()
             val times = learner.wordInfo(w)?.second ?: 0
-            val about = learner.mind.words[w]?.meaning?.let { if (it == YOU) "you" else thingName(it).substringBefore(" (") } ?: "something"
+            val about = learner.meaningOf(w)?.let { describeMeaning(it) } ?: "something"
             firstTime("understood", "First word understood: \"$w\" means $about to it, after hearing it $times times. It can say it after a sleep.")
         }
         if (heard.lost.isNotEmpty()) record(EntryKind.NOTE, "No longer sure of: ${heard.lost.joinToString(", ")}")
@@ -896,6 +990,23 @@ class Creature(private val context: Context) {
         if (!met) meet()
     }
 
+    /** How ready it is to learn right now, from its drives (research note 04): never below a quarter. In thousandths. */
+    private fun learningGain(): Long {
+        val e = 0.4 + 0.6 * drives.energy / 100.0
+        val c = 0.5 + 0.5 * drives.curiosity / 100.0
+        val s = 1.0 - 0.7 * drives.stress / 100.0
+        return ((e * c * s).coerceIn(Settings.LEARN_GAIN_FLOOR, 1.0) * 1000).toLong()
+    }
+
+    /** A word's meaning in plain words: a thing's name, you, or a kind ("round, blue things"). */
+    private fun describeMeaning(m: String): String = when {
+        m == YOU -> "you"
+        m.startsWith(dev.nurture.zero.KIND) -> Things.describe(m.removePrefix(dev.nurture.zero.KIND).split(",")).ifEmpty { "a kind of thing" }.let { "$it things" }
+        else -> "the " + thingName(m).substringBefore(" (")
+    }
+
+    private fun plain(item: FloorItem) = item.text.substringBefore(" (")
+
     /** The signs it can choose from in [base], fewer when it is young. */
     private fun signsFor(base: String): List<String> =
         (SIGNS_FOR[base] ?: SIGNS_FOR.getValue("idle")) + (if (nights >= Settings.SIGNS_WIDEN_AT_NIGHT) SIGNS_LATER[base].orEmpty() else emptyList())
@@ -917,6 +1028,8 @@ class Creature(private val context: Context) {
     private fun hint(): String? = when {
         !met -> "Touch the glass."
         drives.asleep -> null
+        referencing?.let { it.second > System.currentTimeMillis() } == true ->
+            "It is looking to you about the new thing. Hold it to reassure, or tap it twice quickly to warn."
         !prefs.getBoolean("hint.rewarded", false) -> "When a line rises, tap it to reward it, or hold it to discourage."
         learner.understands() == 0 -> "Say hello while it is looking at you."
         !prefs.getBoolean("hint.named", false) && floor.isNotEmpty() -> "Tap a thing and give it a word."
@@ -965,6 +1078,7 @@ class Creature(private val context: Context) {
             card = card,
             hint = hint(),
             likedHue = runCatching { learner.favourite("hue") }.getOrNull(),
+            likesSwirl = runCatching { (learner.mind.touch["swirl"]?.valence ?: 0.0) > Settings.ZERO_FEELING_SHOWS }.getOrDefault(false),
         )
         // First like and first fear, from what its body now shows.
         val fs = _ui.value.feelings
@@ -1054,6 +1168,7 @@ class Creature(private val context: Context) {
             "thing" to listOf("tilt", "peek", "look-you"),
             "idle" to listOf("look-you", "peek", "sigh", "none"),
             "woke" to listOf("look-you", "wiggle", "none"),
+            "stirred" to listOf("look-you", "wiggle", "none"),
         )
 
         /** Signs that join in from night [Settings.SIGNS_WIDEN_AT_NIGHT]: its repertoire grows with age, not with care. */
@@ -1064,6 +1179,7 @@ class Creature(private val context: Context) {
             "thing" to listOf("hop"),
             "idle" to listOf("wiggle"),
             "woke" to listOf("hop"),
+            "stirred" to listOf("hop"),
         )
 
         /** The user, as a referent: words said while it faces you come to mean you. */

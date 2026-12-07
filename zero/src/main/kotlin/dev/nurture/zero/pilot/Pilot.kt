@@ -221,4 +221,57 @@ fun main(args: Array<String>) {
     println("| Condition | What happens | Mean | SD | Min | Max |")
     println("|---|---|---|---|---|---|")
     for (c in Taste.values()) println(row(c.name.lowercase(), c.what, seeds.map { runTaste(c, it) }))
+    printKinds(seeds)
+}
+
+enum class Kinds(val what: String) {
+    PAIRED("each word is said about things of one shape, in any colour"),
+    SHUFFLED("control: each naming uses a word picked at random"),
+    FROZEN("control: learning switched off"),
+}
+
+/**
+ * Words for kinds. Three shapes, each with its own made-up word. The caregiver
+ * names [KIND_NAMINGS] things (random shape, random colour from 4), each while
+ * the creature looks at it, with one other random thing present. Test: for each
+ * shape, a never-seen colour (hue 5) of that shape next to one of another shape;
+ * does the word make it turn to the right one? Returns share correct (chance 0.5,
+ * counting no turn as a coin flip).
+ */
+const val KIND_NAMINGS = 18
+
+fun runKinds(c: Kinds, seed: Long): Double {
+    val rng = Rng(seed)
+    val l = Learner.open(null, Params(plastic = c != Kinds.FROZEN))
+    val words = List(3) { "k" + rng.nextInt(100000) }
+    fun thing(shape: Int, hue: Int) = "thing:s${shape}h$hue".also { l.drop(it, 0, listOf("shape:$shape", "hue:$hue")) }
+    var t = 1L
+    repeat(KIND_NAMINGS) {
+        val shape = rng.nextInt(3); val hue = rng.nextInt(4)
+        val target = thing(shape, hue)
+        val other = thing((shape + 1 + rng.nextInt(2)) % 3, rng.nextInt(4))
+        val w = if (c == Kinds.SHUFFLED) words[rng.nextInt(3)] else words[shape]
+        l.hear(listOf(w), listOf(target, other), target, "naming", t++)
+    }
+    var score = 0.0
+    var n = 0
+    for (shape in 0 until 3) for (otherShape in 0 until 3) {
+        if (otherShape == shape) continue
+        val right = thing(shape, 5); val wrong = thing(otherShape, 5)
+        val look = l.mind.lookFor(words[shape], listOf(right, wrong))
+        score += when (look) { right -> 1.0; null -> 0.5; else -> 0.0 }
+        n++
+    }
+    return score / n
+}
+
+fun printKinds(seeds: List<Long>) {
+    println()
+    println("## 4. Words for kinds (share of right turns to a never-seen colour, chance 0.50)")
+    println()
+    println("$KIND_NAMINGS namings of things in 3 shapes and 4 colours, then tests on a fifth colour.")
+    println()
+    println("| Condition | What happens | Mean | SD | Min | Max |")
+    println("|---|---|---|---|---|---|")
+    for (c in Kinds.values()) println(row(c.name.lowercase(), c.what, seeds.map { runKinds(c, it) }))
 }

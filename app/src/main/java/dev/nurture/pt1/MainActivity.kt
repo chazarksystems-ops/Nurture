@@ -93,6 +93,7 @@ class MainActivity : Activity() {
             onWhy = { creature.why(it) }
             onBumped = { creature.bumped(it.hash) }
             onFirstTouch = { creature.meet() }
+            onStir = { fast -> creature.stirred(fast) }
             senses = creature.senses
             onItemTapped = { item -> askWord(item) }
             onItemHeld = { item -> showThingMenu(item) }
@@ -287,6 +288,9 @@ class MainActivity : Activity() {
             if (creature.learner.tornTail) appendLine("note: a half-written last event from a crash was cut off at start")
             appendLine("${creature.learner.eventCount} events, every one checked at start · head ${creature.learner.head.take(12)}")
             appendLine("event log: ${creature.learner.logPath}")
+            appendLine()
+            appendLine("PACING (from its event log; nothing leaves the phone)")
+            append(runCatching { creature.learner.pacing() }.getOrElse { "could not read: ${it.message}\n" })
             appendLine()
             appendLine("WHAT IT HAS LEARNED")
             append(creature.learner.report(System.currentTimeMillis(), { creature.thingName(it) }, { Things.describeKey(it) }))

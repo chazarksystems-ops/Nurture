@@ -29,6 +29,22 @@ object Settings {
     const val SIGNS_WIDEN_AT_NIGHT = 4
     /** How long a milestone card stays up, in seconds. */
     const val CARD_SECONDS = 10L
+
+    // --- Round 2 (docs/near-zero/LEARNING.md) ---
+    /** Learning speed never falls below this share, however tired or tense it is. */
+    const val LEARN_GAIN_FLOOR = 0.25
+    /** A feeling this far from what it expected of a thing shows as a double take. */
+    const val SURPRISE_SHOWS = 0.6
+    /** After a new thing lands it looks to you about it for this long; your touch then is your cue. */
+    const val REFERENCE_SECONDS = 6L
+    /** How a cue feels to it, -1000..1000: a reassuring hold, two quick warning taps. */
+    const val CUE_SOOTHE = 700L
+    const val CUE_ALARM = -700L
+    /** How a stir feels: a slow swirl is play, a hard flick startles. */
+    const val STIR_SWIRL = 400L
+    const val STIR_FLICK = -600L
+    /** A drag through the water faster than this many view-heights a second is a flick. */
+    const val STIR_FLICK_SPEED = 2.5f
     /** How long "Undo" stays up after a thing is taken out of the tank. */
     const val TAKE_OUT_UNDO_SECONDS = 6
     /** At most this many words of one Talk message reach it. */

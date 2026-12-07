@@ -12,6 +12,8 @@ data class HeardResult(
     val lost: List<String> = emptyList(),
     /** Partial understanding: something it half links a heard word to, and glances at. Null if none (or if [lookAt] is set). */
     val glance: String? = null,
+    /** True when [lookAt] is a thing the word was never said with: it used the word for something new (a kind). */
+    val generalised: Boolean = false,
 )
 
 /** What it said, and whether that was a real word or babble. */
@@ -119,17 +121,21 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
     }
 
     /** It heard [forms] while [present] things were around and it was attending to [attended] (or to nothing). */
-    @Synchronized fun hear(forms: List<String>, present: List<String>, attended: String?, source: String, t: Long): HeardResult {
+    @Synchronized fun hear(forms: List<String>, present: List<String>, attended: String?, source: String, t: Long, gainMilli: Long = 1000): HeardResult {
         val before = forms.filter { mind.words[it]?.state == WordState.HEARD || it !in mind.words }
         val had = forms.filter { mind.words[it]?.let { w -> w.state != WordState.HEARD } == true }
         // Comprehension is read before this exposure can teach anything.
         val lookAt = forms.firstNotNullOfOrNull { mind.lookFor(it, present) }
         val glance = if (lookAt != null) null else forms.firstNotNullOfOrNull { mind.glanceFor(it, present) }
-        emit(t, "label", mapOf("forms" to forms, "present" to present.sorted(), "attended" to attended, "source" to source))
+        val generalised = lookAt != null && forms.none { mind.words[it]?.cooc?.containsKey(lookAt) == true }
+        val data = mutableMapOf<String, Any?>("forms" to forms, "present" to present.sorted(), "attended" to attended, "source" to source)
+        if (gainMilli != 1000L) data["gain"] = gainMilli.coerceIn(0L, 1000L)
+        emit(t, "label", data)
         return HeardResult(
             before.filter { mind.words[it]?.state == WordState.UNDERSTOOD }.distinct(), lookAt,
             had.filter { mind.words[it]?.state == WordState.HEARD }.distinct(),
             glance,
+            generalised,
         )
     }
 
@@ -197,6 +203,19 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
         return action
     }
 
+    /** The pacing log: when each first came, sessions, signs. Read from the event log alone. */
+    @Synchronized fun pacing(): String {
+        val all = ArrayList<Event>()
+        log.forEach { all += it }
+        return Pacing.report(all, mind.params, retracted)
+    }
+
+    /** The last surprise [item] gave it, 0 none to 1 the most. */
+    @Synchronized fun surprise(item: String): Double = mind.surprise[item] ?: 0.0
+
+    /** What a word means to it, in the mind's own terms: a thing id, "you", "kind:" and features, or null. */
+    @Synchronized fun meaningOf(form: String): String? = mind.words[form]?.meaning
+
     /** Rewards it has had for anything it did in [ctx]. */
     @Synchronized fun rewardsIn(ctx: String): Int = mind.rewardsIn(ctx)
 
@@ -238,7 +257,9 @@ class Learner private constructor(private val log: EventLog, mind: Mind) {
     @Synchronized fun report(nowMs: Long, name: (String) -> String = { it }, feature: (String) -> String = { it }): String = buildString {
         appendLine("understands ${mind.understands} · says ${mind.says} · heard ${mind.words.size} · nights ${mind.nights}" + (if (retracted.isEmpty()) "" else " · taken back ${retracted.size}"))
         for (w in mind.words.values.sortedWith(compareByDescending<Word> { it.state }.thenByDescending { it.strength })) {
-            val about = w.referent?.let { " -> ${name(it)}" }.orEmpty()
+            val m = w.meaning
+            val about = if (m != null && m.startsWith(KIND)) " -> kind: " + m.removePrefix(KIND).split(",").joinToString(" ") { feature(it) }
+                else w.referent?.let { " -> ${name(it)}" }.orEmpty()
             val lost = if (w.lost > 0) ", lost ${w.lost}x" else ""
             appendLine("%s  %s  %.2f%s  (heard %d, patted %d%s)".format(w.form, w.state.name.lowercase(), w.strength, about, w.heard, w.uses, lost))
         }
